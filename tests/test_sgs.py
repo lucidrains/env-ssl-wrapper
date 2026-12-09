@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import inspect
+from functools import partial
+
 import numpy as np
 import pytest
 import torch
@@ -986,3 +989,133 @@ def test_sgs_wrapper_reset_at_updates_slot_state():
     assert slot_obs.shape == (2,)
     assert slot_info['sgs_config_id'] == int(env.current_config_ids[0])
     assert not env._done_since_reset[0]
+
+def test_frontier_score_fns_work_directly_and_via_partial_in_sampler():
+    configs = [np.array([float(i)]) for i in range(6)]
+    difficulty = torch.linspace(0., 1., 6)
+    group_ids = torch.tensor([0, 0, 0, 1, 1, 1])
+
+    for fn in (ladder_score_fn, difficulty_score_fn, group_ladder_score_fn):
+        params = inspect.signature(fn).parameters
+        assert all(p.kind != inspect.Parameter.VAR_KEYWORD for p in params.values())
+        assert {'target', 'kappa', 'eps', 'unvisited_weight', 'probe_offset', 'threshold'} <= set(params)
+
+    for score_fn in (
+        ladder_score_fn,
+        partial(difficulty_score_fn, difficulty = difficulty),
+        partial(group_ladder_score_fn, group_ids = group_ids),
+    ):
+        sampler = SGSSampler(configs, frontier_success_rate = .35, score_fn = score_fn, seed = 0)
+        sampler.update(list(range(6)), [1., 1., .5, .2, 0., 0.])
+        assert sampler.probs.shape == (6,)
+        assert torch.isclose(sampler.probs.sum(), torch.tensor(1.), atol = 1e-6)
+
+    # partial-bound hparams must win over the sampler's defaults instead of being overwritten
+    pinned = SGSSampler(
+        configs[:3],
+        target = 0.5,
+        kappa = 2.,
+        score_fn = partial(sgs_score_fn, target = 0.9, kappa = 10.),
+        seed = 0,
+    )
+    pinned.update([0, 1, 2], [0.1, 0.5, 0.9])
+    assert int(pinned.weights.argmax()) == 2
+
+def test_sgs_score_fn_large_kappa_no_underflow():
+    p = torch.tensor([0.0, 0.5, 1.0])
+    w = sgs_score_fn(p, target = 0.5, kappa = 500., eps = 0.05)
+
+    assert torch.isfinite(w).all()
+    assert torch.isclose(w[1], torch.tensor(1.), atol = 1e-6)
+    assert w[0] < 1e-6 and w[2] < 1e-6
+
+    # lists / numpy arrays work seamlessly, mismatched counts length raises
+    w_list = sgs_score_fn([0.0, 0.5, 1.0], [5, 5, 5], target = 0.5, kappa = 2.)
+    assert w_list.shape == (3,)
+
+    with pytest.raises(AssertionError, match = 'counts length'):
+        sgs_score_fn(p, torch.tensor([1, 2]))
+
+def test_sgs_sampler_synced_aliases_and_live_hparam_invalidation():
+    sampler = SGSSampler([np.array([0.]), np.array([1.]), np.array([2.])], target = 0.2, kappa = 6., seed = 0)
+    sampler.update([0, 1, 2], [0.2, 0.5, 0.9])
+
+    assert int(sampler.probs.argmax()) == 0
+
+    sampler.frontier_success_rate = 0.9
+    assert sampler.target == 0.9
+    assert int(sampler.probs.argmax()) == 2
+
+    sampler.target = 0.5
+    assert sampler.frontier_success_rate == 0.5
+    assert int(sampler.probs.argmax()) == 1
+
+    before = sampler.probs.clone()
+    sampler.kernel_sharpness = 1.
+    assert sampler.kappa == 1.
+    assert not torch.allclose(sampler.probs, before)
+
+def test_sgs_sampler_deep_copies_dict_configs():
+    cfg = {'qpos': np.array([1., 2.], dtype = np.float32)}
+    sampler = SGSSampler([cfg], seed = 0)
+
+    drawn, _ = sampler.sample()
+    drawn['qpos'][:] = 99.
+    assert np.allclose(sampler.configs[0]['qpos'], [1., 2.])
+
+    added = {'qpos': np.array([3., 4.], dtype = np.float32)}
+    idx = sampler.add_config(added)
+    added['qpos'][:] = -1.
+    assert np.allclose(sampler.configs[idx]['qpos'], [3., 4.])
+
+def test_sgs_wrapper_disable_clears_stale_ids_and_still_resets_when_owned():
+    # autoresetting env: disabling must clear stale config ids so subsequent native episodes aren't falsely credited
+    configs = [np.array([0.2, 0.0]), np.array([0.8, 0.0])]
+    env = SGSWrapper(StandardizeEnvWrapper(AutoResettingGoalEnv), reset_configs = configs, set_state_fn = lambda *_: None, seed = 0)
+
+    env.reset()
+    assert int(env.current_config_ids[0]) in (0, 1)
+
+    env.enabled = False
+    for _ in range(10):
+        env.step(torch.zeros(1, 2))
+
+    # only the episode started before disabling is credited; subsequent native episodes have id -1
+    assert int(env.counts.sum().item()) == 1
+    assert int(env.current_config_ids[0]) == -1
+
+    # owned autoreset: disabling must still reset the inner env so DoneTrackerWrapper does not crash
+    owned = SGSWrapper(StandardizeEnvWrapper(ConfigurableGoalEnv), reset_configs = configs, autoresets = True, seed = 0)
+    owned.reset()
+    owned.enabled = False
+
+    for _ in range(6):
+        obs, *_ = owned.step(torch.zeros(1, 2))
+        assert obs.shape == (1, 2)
+
+    assert int(owned.counts.sum().item()) == 1
+    assert int(owned.current_config_ids[0]) == -1
+
+def test_sgs_wrapper_owns_reset_with_set_state_fn():
+    applied = []
+
+    def set_state_fn(env, state, cfg_id, obs):
+        applied.append(int(cfg_id))
+        return torch.as_tensor(state, dtype = obs.dtype).reshape_as(obs)
+
+    configs = [np.array([0.2, 0.0]), np.array([0.8, 0.0])]
+    env = SGSWrapper(
+        StandardizeEnvWrapper(ConfigurableGoalEnv),
+        reset_configs = configs,
+        autoresets = True,
+        set_state_fn = set_state_fn,
+        seed = 0,
+    )
+
+    env.reset()
+    for _ in range(6):
+        obs, *_ = env.step(torch.zeros(1, 2))
+        assert obs.shape == (1, 2)
+
+    assert len(applied) >= 3
+    assert int(env.counts.sum().item()) >= 3

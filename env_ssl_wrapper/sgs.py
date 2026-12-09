@@ -5,6 +5,7 @@ import os
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -17,6 +18,7 @@ from torch import Tensor
 from env_ssl_wrapper.standardize.helpers import (
     EnvWrapper,
     copy_leaf,
+    copy_tree,
     default,
     divisible_by,
     dones_of,
@@ -34,36 +36,57 @@ from env_ssl_wrapper.standardize.seeding import reset_env_at, write_slot_obs
 
 # helpers
 
+POS_PARAM_KINDS = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+
+def _signature_params(fn: Callable):
+    try:
+        return inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return None
+
+def _inherit_kwargs(source: Callable, *, exclude: tuple[str, ...] = ()):
+    # propagate keyword-only params from `source` onto a forwarding wrapper so
+    # inspect.signature, help(), and inject_args see the exact public parameters
+    src_params = [
+        p for p in inspect.signature(source).parameters.values()
+        if p.kind == inspect.Parameter.KEYWORD_ONLY and p.name not in exclude
+    ]
+
+    def decorate(fn: Callable):
+        sig = inspect.signature(fn)
+        own = [p for p in sig.parameters.values() if p.kind != inspect.Parameter.VAR_KEYWORD]
+        own_names = {p.name for p in own}
+        fn.__signature__ = sig.replace(parameters = own + [p for p in src_params if p.name not in own_names])
+        return fn
+
+    return decorate
+
 def call_hook(fn: Callable, *args):
     # pass only as many positional args as `fn` accepts, so trailing args can be ignored
-    try:
-        params = list(inspect.signature(fn).parameters.values())
-    except (TypeError, ValueError):
+    params = _signature_params(fn)
+
+    if not exists(params) or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values()):
         return fn(*args)
 
-    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
-        return fn(*args)
-
-    num_pos = sum(
-        p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        for p in params
-    )
+    num_pos = sum(p.kind in POS_PARAM_KINDS for p in params.values())
     return fn(*args[:num_pos])
 
 def resolve_schedule(val: float | Callable[[int], float], step: int) -> float:
     return float(val(step)) if callable(val) else float(val)
 
 def inject_args(fn: Callable, available: dict) -> dict:
-    # dependency injection: hand a callable only the named arguments it declares
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return dict(available)
+    # dependency injection: hand a callable only the named arguments it declares,
+    # preserving any keywords explicitly bound via functools.partial
+    bound = fn.keywords if isinstance(fn, partial) else ()
+    params = _signature_params(fn)
 
-    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-        return dict(available)
+    if not exists(params) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return {name: val for name, val in available.items() if name not in bound}
 
-    return {name: val for name, val in available.items() if name in params}
+    return {
+        name: val for name, val in available.items()
+        if name in params and name not in bound and params[name].kind != inspect.Parameter.POSITIONAL_ONLY
+    }
 
 def call_injected(fn: Callable, available: dict):
     return fn(**inject_args(fn, available))
@@ -76,16 +99,31 @@ def default_success_fn(obs, reward, terminated, truncated, info):
 
     return terminated
 
+def copy_state(x):
+    return copy_tree(x) if isinstance(x, (dict, list, tuple)) else copy_leaf(x)
+
+def _as_float(x) -> Tensor:
+    if torch.is_tensor(x):
+        return x if x.is_floating_point() else x.float()
+    return torch.as_tensor(x, dtype = torch.float32)
+
 def to_1d(x, *, length: int | None = None, name: str = '', dtype = None, device = None, optional: bool = False) -> Tensor | None:
     if not exists(x):
         assert optional, f'{name or "tensor"} must not be None'
         return None
+
     t = torch.as_tensor(x, dtype = dtype, device = device).reshape(-1)
     assert not exists(length) or t.numel() == length, f'{name} length {t.numel()} must match p length {length}'
     return t
 
 def mask_unvisited(weights: Tensor, p: Tensor, counts: Tensor | None, unvisited_weight: float) -> Tensor:
-    unvisited = torch.isnan(p) | (torch.as_tensor(counts, device = p.device) <= 0) if exists(counts) else torch.isnan(p)
+    unvisited = torch.isnan(p)
+
+    if exists(counts):
+        c = torch.as_tensor(counts, device = p.device)
+        assert c.numel() == p.numel(), f'counts length {c.numel()} must match p length {p.numel()}'
+        unvisited = unvisited | (c.reshape(p.shape) <= 0)
+
     return weights.masked_fill(unvisited, float(unvisited_weight))
 
 # curriculum score & sampling functions
@@ -98,36 +136,42 @@ def sgs_score_fn(
     target: float = 0.5,
     kappa: float = 2.,
     eps: float = 0.05,
-    unvisited_weight: float = 1.
+    unvisited_weight: float = 1.,
 ) -> Tensor:
     """Beta kernel peaked at `target` competence (SGS Eq. 2)."""
     assert 0. <= target <= 1., f'target must be within [0, 1], got {target}'
     assert kappa >= 0., f'kappa must be non-negative, got {kappa}'
     assert eps > 0., f'eps must be positive, got {eps}'
 
-    # beta_i = (p_i + eps)^(kappa * t) * (1 - p_i + eps)^(kappa * (1 - t))
+    # log(beta_i / peak) = alpha * log((p_i + eps) / (t + eps)) + beta * log((1 - p_i + eps) / (1 - t + eps))
 
+    p = _as_float(p)
     alpha, beta = kappa * target, kappa * (1. - target)
     p_clamped = p.nan_to_num(target).clamp(0., 1.)
 
-    raw = ((p_clamped + eps) ** alpha) * ((1. - p_clamped + eps) ** beta)
-    peak = ((target + eps) ** alpha) * ((1. - target + eps) ** beta)
+    log_ratio = (
+        alpha * ((p_clamped + eps) / (target + eps)).log() +
+        beta * ((1. - p_clamped + eps) / (1. - target + eps)).log()
+    )
 
-    return mask_unvisited(raw / max(float(peak), 1e-12), p, counts, unvisited_weight)
+    return mask_unvisited(log_ratio.exp(), p, counts, unvisited_weight)
 
 def variance_score_fn(p: Tensor, counts: Tensor | None = None, *, eps: float = 0.05, unvisited_weight: float = 1.) -> Tensor:
     """Bernoulli variance score p * (1 - p) + eps, peaking at p = 0.5."""
+    p = _as_float(p)
     p_clamped = p.nan_to_num(0.5).clamp(0., 1.)
     return mask_unvisited(p_clamped * (1. - p_clamped) + eps, p, counts, unvisited_weight)
 
 def uniform_score_fn(p: Tensor, counts: Tensor | None = None) -> Tensor:
     """Flat uniform weights across all configurations."""
-    return torch.ones_like(p, dtype = torch.float32)
+    return torch.ones_like(_as_float(p), dtype = torch.float32)
 
 def sgs_sample_fn(probs: Tensor, rng: np.random.Generator, size: int = 1) -> np.ndarray:
     """Categorical draw over normalized probabilities (eps floor and temperature applied upstream)."""
     probs_np = to_numpy(probs).astype(np.float64)
-    return rng.choice(len(probs_np), size = size, p = probs_np / probs_np.sum())
+    total = probs_np.sum()
+    p = probs_np / total if total > 0. else None
+    return rng.choice(len(probs_np), size = size, p = p)
 
 # ladder & difficulty frontier scoring
 #
@@ -137,19 +181,25 @@ def sgs_sample_fn(probs: Tensor, rng: np.random.Generator, size: int = 1) -> np.
 def _window_sum(x: Tensor, kernel: int) -> Tensor:
     if kernel <= 1:
         return x
-    pooled = F.avg_pool1d(rearrange(x, 'n -> 1 1 n'), kernel, stride = 1, padding = kernel // 2)
+
+    pooled = F.avg_pool1d(rearrange(x, 'n -> 1 1 n'), kernel, stride = 1, padding = kernel // 2, count_include_pad = True)
     return rearrange(pooled, '1 1 n -> n') * kernel
 
 def _smooth(x: Tensor, kernel: int, weights: Tensor | None = None) -> Tensor:
     # sliding-window mean over levels; confidence weights exclude unvisited levels
     if kernel <= 1 or x.numel() < kernel:
         return x
+
     w = weights if exists(weights) else torch.ones_like(x)
     num, den = _window_sum(x * w, kernel), _window_sum(w, kernel)
     return torch.where(den > 0., num / den.clamp(min = 1e-12), 0.)
 
 def _gaussian(x: Tensor, center: float | Tensor, width: float) -> Tensor:
     return torch.exp(-0.5 * ((x - center) / width) ** 2)
+
+def _ladder_positions(p: Tensor, fallback: int) -> tuple[Tensor, int]:
+    n = p.numel()
+    return torch.arange(n, dtype = p.dtype, device = p.device), min(max(int(fallback), 0), n - 1)
 
 def _frontier(p, counts, positions, *, threshold = .25, min_count = 2, kernel = 5, fallback = 0., mask = None, pos_name = 'positions') -> float:
     assert 0. <= threshold <= 1., f'threshold must be within [0, 1], got {threshold}'
@@ -162,14 +212,14 @@ def _frontier(p, counts, positions, *, threshold = .25, min_count = 2, kernel = 
     positions = to_1d(positions, length = n, name = pos_name, dtype = p.dtype, device = p.device)
     mask = to_1d(mask, length = n, name = 'frontier_mask', dtype = torch.bool, device = p.device, optional = True)
 
+    assert torch.isfinite(positions).all(), f'{pos_name} must be finite'
+
     if exists(mask):
         p, positions = p[mask], positions[mask]
         counts = counts[mask] if exists(counts) else None
 
     if p.numel() == 0:
         return float(fallback)
-
-    assert torch.isfinite(positions).all(), f'{pos_name} must be finite'
 
     # collapse replicas at identical positions, then smooth across sorted levels
 
@@ -195,6 +245,19 @@ def _frontier(p, counts, positions, *, threshold = .25, min_count = 2, kernel = 
     hit = (rates >= threshold).nonzero().flatten()
     return float(levels[hit[-1]]) if hit.numel() else float(fallback)
 
+def _rare_probe(positions: Tensor, p: Tensor, counts: Tensor | None, star: float, *, gain: float, width: float, gap: float, min_count: int, min_p: float) -> Tensor | float:
+    # boost the nearest observed success at least `gap` past the frontier wall
+    p_clean = p.nan_to_num(0.)
+    eligible = (positions >= star + gap) & (p_clean > 0.) & (p_clean >= min_p)
+
+    if exists(counts) and min_count > 0:
+        eligible = eligible & (counts >= min_count)
+
+    if not eligible.any():
+        return 0.
+
+    return gain * _gaussian(positions, positions[eligible].min(), width)
+
 def _frontier_score(
     p, counts, positions,
     *,
@@ -204,7 +267,7 @@ def _frontier_score(
     retain_weight = .35, envelope_span = .09, envelope_width = .04,
     tail_mask = None, tail_gain = 0.,
     threshold = .25, min_count = 2, kernel = 5, fallback = .05,
-    mask = None, pos_name = 'positions'
+    mask = None, pos_name = 'positions',
 ) -> Tensor:
     assert probe_width > 0. and envelope_width > 0., 'probe_width and envelope_width must be positive'
     assert probe_offset >= 0. and envelope_span >= 0., 'probe_offset and envelope_span must be non-negative'
@@ -221,7 +284,7 @@ def _frontier_score(
     n = p.numel()
     counts = to_1d(counts, length = n, name = 'counts', device = p.device, optional = True)
     positions = to_1d(positions, length = n, name = pos_name, dtype = p.dtype, device = p.device)
-    tail = to_1d(tail_mask, length = n, name = 'tail_mask', dtype = torch.bool, device = p.device, optional = True) if tail_gain > 0. else None
+    tail = to_1d(tail_mask, length = n, name = 'tail_mask', dtype = torch.bool, device = p.device, optional = True)
 
     star = _frontier(
         p, counts, positions,
@@ -238,17 +301,14 @@ def _frontier_score(
 
     weights = torch.maximum(base * envelope, probe).maximum(retain)
 
-    # rare-success probe: boost the nearest observed success at least `rare_gap` past the wall
-
     if rare_gain > 0.:
-        p_clean = p.nan_to_num(0.)
-        eligible = (positions >= star + rare_gap) & (p_clean > 0.) & (p_clean >= rare_min_p)
-        if exists(counts) and rare_min_count > 0:
-            eligible = eligible & (counts >= rare_min_count)
-        if eligible.any():
-            weights = weights + rare_gain * _gaussian(positions, positions[eligible].min(), default(rare_width, probe_width))
+        weights = weights + _rare_probe(
+            positions, p, counts, star,
+            gain = rare_gain, width = default(rare_width, probe_width),
+            gap = rare_gap, min_count = rare_min_count, min_p = rare_min_p,
+        )
 
-    if exists(tail):
+    if tail_gain > 0.:
         weights = weights + tail.to(weights.dtype) * tail_gain
 
     return weights
@@ -259,9 +319,8 @@ def ladder_frontier_index(p, counts = None, *, threshold = .25, min_count = 2, k
     if p.numel() == 0:
         return 0
 
-    idx = torch.arange(p.numel(), dtype = p.dtype, device = p.device)
-    fallback = min(max(int(fallback), 0), p.numel() - 1)
-    return int(_frontier(p, counts, idx, threshold = threshold, min_count = min_count, kernel = kernel, fallback = fallback))
+    idx, clamped_fallback = _ladder_positions(p, fallback)
+    return int(_frontier(p, counts, idx, threshold = threshold, min_count = min_count, kernel = kernel, fallback = clamped_fallback))
 
 def difficulty_frontier(p, counts, difficulty, *, threshold = .25, min_count = 2, kernel = 5, fallback = .05, frontier_mask = None) -> float:
     """Largest difficulty whose aggregated success rate clears `threshold`."""
@@ -271,22 +330,23 @@ def difficulty_frontier(p, counts, difficulty, *, threshold = .25, min_count = 2
         fallback = fallback, mask = frontier_mask, pos_name = 'difficulty',
     )
 
-def ladder_score_fn(p, counts = None, *, probe_offset = 5., probe_width = 6., envelope_span = 15., envelope_width = 6., fallback = 4, **kwargs) -> Tensor:
+@_inherit_kwargs(_frontier_score, exclude = ('mask', 'pos_name'))
+def ladder_score_fn(p, counts = None, *, probe_offset = 5., probe_width = 6., envelope_span = 15., envelope_width = 6., fallback = 4, frontier_mask = None, **kwargs) -> Tensor:
     """Frontier score over an index-ordered bank."""
     p = to_1d(p).float()
     if p.numel() == 0:
         return p
 
-    idx = torch.arange(p.numel(), dtype = p.dtype, device = p.device)
-    fallback = min(max(int(fallback), 0), p.numel() - 1)
+    idx, clamped_fallback = _ladder_positions(p, fallback)
     return _frontier_score(
         p, counts, idx,
         probe_offset = probe_offset, probe_width = probe_width,
         envelope_span = envelope_span, envelope_width = envelope_width,
-        fallback = fallback, **kwargs,
+        fallback = clamped_fallback, mask = frontier_mask, **kwargs,
     )
 
-def group_ladder_score_fn(p, counts = None, *, group_ids, group_weights = None, normalize_groups = False, tail_mask = None, **kwargs) -> Tensor:
+@_inherit_kwargs(ladder_score_fn)
+def group_ladder_score_fn(p, counts = None, *, group_ids, group_weights = None, normalize_groups = False, tail_mask = None, frontier_mask = None, **kwargs) -> Tensor:
     """Per-group frontier score over a concatenated bank of difficulty families."""
     p = to_1d(p).float()
     n = p.numel()
@@ -296,6 +356,7 @@ def group_ladder_score_fn(p, counts = None, *, group_ids, group_weights = None, 
     ids = to_1d(group_ids, length = n, name = 'group_ids', device = p.device)
     counts = to_1d(counts, length = n, name = 'counts', device = p.device, optional = True)
     tail_mask = to_1d(tail_mask, length = n, name = 'tail_mask', dtype = torch.bool, device = p.device, optional = True)
+    frontier_mask = to_1d(frontier_mask, length = n, name = 'frontier_mask', dtype = torch.bool, device = p.device, optional = True)
 
     groups = ids.unique(sorted = True)
 
@@ -314,11 +375,13 @@ def group_ladder_score_fn(p, counts = None, *, group_ids, group_weights = None, 
             p[mask],
             counts[mask] if exists(counts) else None,
             tail_mask = tail_mask[mask] if exists(tail_mask) else None,
+            frontier_mask = frontier_mask[mask] if exists(frontier_mask) else None,
             **kwargs,
         )
 
     return weights
 
+@_inherit_kwargs(_frontier_score, exclude = ('mask', 'pos_name'))
 def difficulty_score_fn(p, counts = None, *, difficulty, normalize_groups = True, frontier_mask = None, **kwargs) -> Tensor:
     """Frontier score over a bank with an explicit difficulty per config."""
     p = to_1d(p).float()
@@ -344,7 +407,7 @@ def build_difficulty_bank(
     native_size: int = 56,
     exponent: float = 1.35,
     max_difficulty: float = 1.,
-    schedule: Sequence[int] | None = None
+    schedule: Sequence[int] | None = None,
 ) -> tuple[list, np.ndarray, np.ndarray]:
     """
     Build a difficulty-ordered ladder at `(i / (ladder_size - 1)) ** exponent * max_difficulty`,
@@ -362,15 +425,12 @@ def build_difficulty_bank(
     schedule = list(range(len(generators))) if not exists(schedule) else [int(i) for i in schedule]
     assert schedule and all(0 <= i < len(generators) for i in schedule), f'invalid schedule {schedule}'
 
-    ladder, difficulty = [], []
-    for i in range(ladder_size):
-        w = float((i / (ladder_size - 1)) ** exponent * max_difficulty)
-        ladder.append(generators[schedule[i % len(schedule)]](w))
-        difficulty.append(w)
+    ladder_w = np.linspace(0., 1., ladder_size, dtype = np.float64) ** exponent * max_difficulty
+    ladder = [generators[schedule[i % len(schedule)]](float(w)) for i, w in enumerate(ladder_w)]
 
     configs = ladder + [native_config] * native_size
-    difficulty = np.asarray(difficulty + [1.] * native_size, dtype = np.float32)
-    native_mask = np.asarray([False] * ladder_size + [True] * native_size, dtype = bool)
+    difficulty = np.concatenate([ladder_w, np.ones(native_size)]).astype(np.float32)
+    native_mask = np.concatenate([np.zeros(ladder_size, dtype = bool), np.ones(native_size, dtype = bool)])
 
     return configs, difficulty, native_mask
 
@@ -399,6 +459,17 @@ class BankGroup:
     success_fn: Callable | None = None
     hparams: dict[str, Any] = field(default_factory = dict)
 
+    def split_children(self) -> tuple[list[int], list[int], list[int], list[BankGroup]]:
+        leaf_pos, leaf_ids, group_pos, subgroups = [], [], [], []
+        for i, child in enumerate(self.children):
+            if isinstance(child, int):
+                leaf_pos.append(i)
+                leaf_ids.append(child)
+            else:
+                group_pos.append(i)
+                subgroups.append(child)
+        return leaf_pos, leaf_ids, group_pos, subgroups
+
 class HierarchyState(NamedTuple):
     probs: Tensor
     group_rates: dict[str, float]
@@ -406,22 +477,23 @@ class HierarchyState(NamedTuple):
 
 def pooled_success_fn(child_rates, child_counts = None, **kwargs) -> float:
     """Count-weighted mean of child success rates."""
-    rates = np.asarray(child_rates, dtype = float)
+    rates = to_numpy(child_rates).astype(float)
     valid = ~np.isnan(rates)
 
     if not valid.any():
         return float('nan')
 
-    if not exists(child_counts):
-        return float(rates[valid].mean())
+    if exists(child_counts):
+        counts = to_numpy(child_counts).astype(float).clip(min = 0.)
+        total = counts[valid].sum()
+        if total > 0.:
+            return float((rates[valid] * counts[valid]).sum() / total)
 
-    counts = np.asarray(child_counts, dtype = float)
-    total = counts[valid].sum()
-    return float((rates[valid] * counts[valid]).sum() / total) if total > 0. else float(rates[valid].mean())
+    return float(rates[valid].mean())
 
 def max_success_fn(child_rates, **kwargs) -> float:
     """Optimistic group pooling: max over observed child success rates."""
-    rates = np.asarray(child_rates, dtype = float)
+    rates = to_numpy(child_rates).astype(float)
     valid = ~np.isnan(rates)
     return float(rates[valid].max()) if valid.any() else float('nan')
 
@@ -440,7 +512,7 @@ def parse_bank(spec) -> tuple[list, BankGroup, dict[str, BankGroup]]:
 
         is_dict = isinstance(node, dict)
         raw_children = node['configs'] if is_dict else node
-        assert len(raw_children) > 0, 'a group must have at least one child'
+        assert len(raw_children) > 0, 'configs must not be empty' if is_root else 'a group must have at least one child'
 
         children = [parse(child) for child in raw_children]
         depth = 1 + max(0 if isinstance(c, int) else c.depth for c in children)
@@ -505,7 +577,6 @@ class SGSSampler:
         self.configs, self._root, self._groups = parse_bank(root_spec)
         self.depth = self._root.depth
 
-        assert len(self.configs) > 0, 'configs must not be empty'
         assert window >= 1, f'window must be at least 1, got {window}'
         assert eps > 0., f'eps must be positive, got {eps}'
         assert not exists(log_every) or log_every >= 1, f'log_every must be at least 1, got {log_every}'
@@ -513,8 +584,6 @@ class SGSSampler:
         # paper aliases: target / kappa
         self.target = target if exists(target) else frontier_success_rate
         self.kappa = kappa if exists(kappa) else kernel_sharpness
-        self.frontier_success_rate = self.target
-        self.kernel_sharpness = self.kappa
 
         self.eps = float(eps)
         self.window = int(window)
@@ -539,7 +608,7 @@ class SGSSampler:
         self.step_count = 0
 
         self._cache: dict[str, Any] = {}
-        self._cache_version: tuple[int, int] | None = None
+        self._cache_version: tuple | None = None
         self._version = 0
 
         self.rng = np.random.default_rng(seed)
@@ -547,9 +616,37 @@ class SGSSampler:
     def __len__(self) -> int:
         return len(self.configs)
 
+    def __repr__(self) -> str:
+        return f'SGSSampler(num_configs = {len(self)}, depth = {self.depth}, step_count = {self.step_count})'
+
+    @property
+    def frontier_success_rate(self):
+        return self.target
+
+    @frontier_success_rate.setter
+    def frontier_success_rate(self, value):
+        self.target = value
+
+    @property
+    def kernel_sharpness(self):
+        return self.kappa
+
+    @kernel_sharpness.setter
+    def kernel_sharpness(self, value):
+        self.kappa = value
+
     def _memo(self, key: str, compute: Callable):
-        version = (self._version, self.step_count)
-        if self._cache_version != version:
+        version = (
+            self._version, self.step_count,
+            self.target, self.kappa, self.eps, self.unvisited_weight,
+            self.temperature, self.uniform_prob,
+            self.score_fn, self.group_score_fn, self.group_success_fn,
+        )
+        stale = not exists(self._cache_version) or any(
+            a is not b and (callable(a) or callable(b) or a != b)
+            for a, b in zip(self._cache_version, version)
+        )
+        if stale:
             self._cache.clear()
             self._cache_version = version
         if key not in self._cache:
@@ -589,20 +686,40 @@ class SGSSampler:
         return (1. - uniform_prob) * probs + uniform_prob * (1. / len(probs))
 
     def _pool_group_rate(self, child_rates: np.ndarray, child_counts: np.ndarray, group: BankGroup) -> float:
-        fn = group.success_fn or self.group_success_fn or pooled_success_fn
+        fn = group.success_fn or self.group_success_fn
+        if not exists(fn):
+            return pooled_success_fn(child_rates, child_counts)
+
         return float(call_injected(fn, dict(
             child_rates = child_rates, child_counts = child_counts,
             rates = child_rates, counts = child_counts,
             name = group.name, depth = group.depth,
         )))
 
+    def _pool_groups(self) -> tuple[dict[str, float], dict[str, int]]:
+        leaf_rates, leaf_counts = to_numpy(self.success_rates), to_numpy(self.counts)
+        rates: dict[str, float] = {}
+        counts: dict[str, int] = {}
+
+        for group in self._groups.values():
+            child_rates = np.asarray([leaf_rates[c] if isinstance(c, int) else rates[c.name] for c in group.children])
+            child_counts = np.asarray([leaf_counts[c] if isinstance(c, int) else counts[c.name] for c in group.children])
+            rates[group.name] = self._pool_group_rate(child_rates, child_counts, group)
+            counts[group.name] = int(child_counts.sum())
+
+        return rates, counts
+
     def _score_group_children(self, p: Tensor, counts: Tensor, group: BankGroup) -> Tensor:
-        fn = self.group_score_fn if exists(self.group_score_fn) else sgs_score_fn
         step = self.step_count
-        weights = to_1d(call_injected(fn, dict(
+        hparams = self._resolved_hparams(step, group.hparams)
+
+        if not exists(self.group_score_fn):
+            return sgs_score_fn(p, counts, **hparams).clamp(min = 0.)
+
+        weights = to_1d(call_injected(self.group_score_fn, dict(
             p = p, counts = counts, step = step, window = self.window,
             name = group.name, depth = group.depth,
-            **self._resolved_hparams(step, group.hparams),
+            **hparams,
         )), dtype = torch.float32)
         assert weights.numel() == p.numel(), f'group_score_fn returned {weights.numel()} weights for {p.numel()} children'
         return weights.clamp(min = 0.)
@@ -610,15 +727,7 @@ class SGSSampler:
     def _compute_hierarchy(self) -> HierarchyState:
         # 1. bottom-up: pool child success rates and counts into each group
 
-        leaf_rates, leaf_counts = to_numpy(self.success_rates), to_numpy(self.counts)
-        group_rates: dict[str, float] = {}
-        group_counts: dict[str, int] = {}
-
-        for group in self._groups.values():
-            child_rates = np.asarray([leaf_rates[c] if isinstance(c, int) else group_rates[c.name] for c in group.children])
-            child_counts = np.asarray([leaf_counts[c] if isinstance(c, int) else group_counts[c.name] for c in group.children])
-            group_rates[group.name] = self._pool_group_rate(child_rates, child_counts, group)
-            group_counts[group.name] = int(child_counts.sum())
+        group_rates, group_counts = self._pool_groups()
 
         # 2. top-down: route probability mass from root to leaves
 
@@ -627,33 +736,33 @@ class SGSSampler:
 
         for group in reversed(self._groups.values()):
             child_weights = torch.zeros(len(group.children))
-            leaf_slots = [(i, c) for i, c in enumerate(group.children) if isinstance(c, int)]
-            group_slots = [(i, c) for i, c in enumerate(group.children) if isinstance(c, BankGroup)]
+            leaf_pos, leaf_ids, group_pos, subgroups = group.split_children()
 
-            if leaf_slots:
-                pos, leaf_ids = zip(*leaf_slots)
-                child_weights[list(pos)] = self.weights[list(leaf_ids)]
+            if leaf_pos:
+                child_weights[leaf_pos] = self.weights[leaf_ids]
 
-            if group_slots:
-                pos, sub = zip(*group_slots)
-                p = torch.tensor([group_rates[g.name] for g in sub], dtype = torch.float32)
-                c = torch.tensor([group_counts[g.name] for g in sub], dtype = torch.long)
-                child_weights[list(pos)] = self._score_group_children(p, c, group)
+            if group_pos:
+                p = torch.tensor([group_rates[g.name] for g in subgroups], dtype = torch.float32)
+                c = torch.tensor([group_counts[g.name] for g in subgroups], dtype = torch.long)
+                child_weights[group_pos] = self._score_group_children(p, c, group)
 
-            for child, prob in zip(group.children, mass[group.name] * self._weights_to_probs(child_weights)):
-                if isinstance(child, int):
-                    probs[child] = prob
-                else:
-                    mass[child.name] = prob
+            child_probs = mass[group.name] * self._weights_to_probs(child_weights)
+
+            if leaf_pos:
+                probs[leaf_ids] = child_probs[leaf_pos]
+
+            for pos, sub in zip(group_pos, subgroups):
+                mass[sub.name] = child_probs[pos]
 
         # 3. apply global uniform mix, then sum leaf mass back up into each group
 
         probs = self._mix_uniform(probs)
         group_probs: dict[str, float] = {}
+
         for group in self._groups.values():
-            group_probs[group.name] = float(sum(
-                probs[c] if isinstance(c, int) else group_probs[c.name] for c in group.children
-            ))
+            _, leaf_ids, _, subgroups = group.split_children()
+            leaf_mass = float(probs[leaf_ids].sum()) if leaf_ids else 0.
+            group_probs[group.name] = leaf_mass + sum(group_probs[g.name] for g in subgroups)
 
         return HierarchyState(probs, group_rates, group_probs)
 
@@ -667,47 +776,59 @@ class SGSSampler:
     @property
     def weights(self) -> Tensor:
         def compute():
-            fn = self.score_fn if exists(self.score_fn) else sgs_score_fn
-            raw = call_injected(fn, self._bank_args(self.step_count))
-            return torch.as_tensor(raw, dtype = torch.float32, device = self.counts.device).clamp(min = 0.)
+            step = self.step_count
+            if exists(self.score_fn):
+                raw = call_injected(self.score_fn, self._bank_args(step))
+                return to_1d(raw, length = len(self.configs), name = 'weights', dtype = torch.float32, device = self.counts.device).clamp(min = 0.)
+            return sgs_score_fn(self.success_rates, self.counts, **self._resolved_hparams(step)).clamp(min = 0.)
 
         return self._memo('weights', compute)
 
     @property
     def probs(self) -> Tensor:
+        if self.depth == 1:
+            return self._memo('probs', lambda: self._mix_uniform(self._weights_to_probs(self.weights)))
         return self._memo('hierarchy', self._compute_hierarchy).probs
 
     @property
     def group_rates(self) -> dict[str, float]:
+        if self.depth == 1:
+            return dict(self._memo('group_rates', lambda: self._pool_groups()[0]))
         return dict(self._memo('hierarchy', self._compute_hierarchy).group_rates)
 
     @property
     def group_probs(self) -> dict[str, float]:
+        if self.depth == 1:
+            return {self._root.name: 1.}
         return dict(self._memo('hierarchy', self._compute_hierarchy).group_probs)
 
     def draw_state(self, idx: int):
         # a config may be a fixed state or a callable drawing one from its own distribution
         entry = self.configs[idx]
-        state = call_hook(entry, self.rng, idx, self.step_count) if callable(entry) else copy_leaf(entry)
+        state = call_hook(entry, self.rng, idx, self.step_count) if callable(entry) else copy_state(entry)
         return call_hook(self.state_transform, state, idx, self.step_count) if exists(self.state_transform) else state
 
     def sample(self, batch_size: int | None = None):
-        size = 1 if not exists(batch_size) else int(batch_size)
+        size = int(default(batch_size, 1))
+        assert size >= 0, f'batch_size must be non-negative, got {size}'
         step = self.step_count
 
-        sample_fn = self.sample_fn if exists(self.sample_fn) else sgs_sample_fn
-        available = dict(
-            **self._bank_args(step),
-            configs = self.configs,
-            weights = self.weights,
-            probs = self.probs,
-            rng = self.rng,
-            size = size,
-            uniform_prob = resolve_schedule(self.uniform_prob, step),
-            temperature = self._effective_temperature(),
-        )
+        if exists(self.sample_fn):
+            available = dict(
+                **self._bank_args(step),
+                configs = self.configs,
+                weights = self.weights,
+                probs = self.probs,
+                rng = self.rng,
+                size = size,
+                uniform_prob = resolve_schedule(self.uniform_prob, step),
+                temperature = self._effective_temperature(),
+            )
+            raw_indices = call_injected(self.sample_fn, available)
+        else:
+            raw_indices = sgs_sample_fn(self.probs, self.rng, size)
 
-        indices = to_numpy(call_injected(sample_fn, available)).astype(int).reshape(-1)
+        indices = to_numpy(raw_indices).astype(int).reshape(-1)
         assert len(indices) == size, f'sample_fn must return {size} indices, got {len(indices)}'
 
         default_prob = resolve_schedule(self.default_prob, step)
@@ -734,7 +855,7 @@ class SGSSampler:
                 self.log()
 
     def log(self):
-        if not exists(self.log_every) or not divisible_by(self.step_count, self.log_every):
+        if not exists(self.log_every) or self.step_count == 0 or not divisible_by(self.step_count, self.log_every):
             return
 
         snapshot = dict(step = self.step_count, success_rates = self.success_rates, probs = self.probs)
@@ -766,7 +887,7 @@ class SGSSampler:
             parent = self._root
 
         idx = len(self.configs)
-        self.configs.append(copy_leaf(config))
+        self.configs.append(config if callable(config) else copy_state(config))
         self.history.append(deque([float(init_p)], maxlen = self.window) if exists(init_p) else deque(maxlen = self.window))
         self.counts = torch.cat([self.counts, torch.tensor([int(exists(init_p))], dtype = torch.long)])
         parent.children.append(idx)
@@ -829,6 +950,9 @@ class SGSWrapper(EnvWrapper):
         self.current_states: list = [None] * self.num_envs
         self._done_since_reset = np.zeros(self.num_envs, dtype = bool)
 
+    def __repr__(self) -> str:
+        return f'SGSWrapper(num_envs = {self.num_envs}, num_configs = {len(self.sampler)}, enabled = {self.enabled})'
+
     @property
     def success_rates(self):
         return self.sampler.success_rates
@@ -863,13 +987,22 @@ class SGSWrapper(EnvWrapper):
     def _options(self, state, cfg_id) -> dict:
         return call_hook(self.reset_options_fn, state, cfg_id) if exists(self.reset_options_fn) else {self.options_key: state}
 
+    def _with_config_id(self, info, cfg_id) -> dict:
+        return {**(info if isinstance(info, dict) else {}), 'sgs_config_id': cfg_id}
+
+    def _inject_options(self, kwargs: dict, state, cfg_id) -> dict:
+        return {**kwargs, 'options': {**(kwargs.get('options') or {}), **self._options(state, cfg_id)}}
+
     def _apply_set_state(self, state, cfg_id, obs):
         res = call_hook(self.set_state_fn, self.env, state, cfg_id, obs)
         return res if exists(res) else obs
 
     def _per_env(self, x, dtype) -> np.ndarray:
         arr = to_numpy(x).astype(dtype).reshape(-1)
-        return np.broadcast_to(arr, (self.num_envs,)).copy() if arr.size == 1 and self.num_envs > 1 else arr
+        if arr.size == 1 and self.num_envs > 1:
+            return np.broadcast_to(arr, (self.num_envs,)).copy()
+        assert arr.size == self.num_envs, f'expected {self.num_envs} per-env values, got {arr.size}'
+        return arr
 
     def _reset_plan(self, options, single: bool):
         explicit = isinstance(options, dict) and (self.options_key in options or 'config_id' in options)
@@ -885,7 +1018,7 @@ class SGSWrapper(EnvWrapper):
         cid = options.get('config_id', -1) if isinstance(options, dict) else -1
         if single:
             return None, int(cid), False
-        return [None] * self.num_envs, np.full(self.num_envs, cid, dtype = int), False
+        return [None] * self.num_envs, self._per_env(cid, int), False
 
     def _reset_slot(self, i: int, obs, options: dict | None = None):
         # reset slot i of the wrapped env and splice the fresh observation into obs
@@ -904,11 +1037,10 @@ class SGSWrapper(EnvWrapper):
 
     def reset_at(self, index: int, seed = None, **kwargs):
         index = int(index)
-        options = kwargs.get('options')
-        state, cfg_id, inject = self._reset_plan(options, single = True)
+        state, cfg_id, inject = self._reset_plan(kwargs.get('options'), single = True)
 
         if inject and not exists(self.set_state_fn):
-            kwargs['options'] = {**(options or {}), **self._options(state, cfg_id)}
+            kwargs = self._inject_options(kwargs, state, cfg_id)
 
         out = reset_env_at(self.env, index, seed = seed, **kwargs)
         if not exists(out):
@@ -921,29 +1053,28 @@ class SGSWrapper(EnvWrapper):
         self.current_config_ids[index] = cfg_id
         self.current_states[index] = state
         self._done_since_reset[index] = False
-        return obs, {**(info if isinstance(info, dict) else {}), 'sgs_config_id': cfg_id}
+        return obs, self._with_config_id(info, cfg_id)
 
     def reset(self, **kwargs):
-        options = kwargs.get('options')
-        states, ids, inject = self._reset_plan(options, single = False)
-        self.current_config_ids, self.current_states = ids, states
+        states, ids, inject = self._reset_plan(kwargs.get('options'), single = False)
 
         state = states[0] if self.num_envs == 1 else states
         cfg_id = int(ids[0]) if self.num_envs == 1 else ids
 
         if inject and not exists(self.set_state_fn):
-            kwargs['options'] = {**(options or {}), **self._options(state, cfg_id)}
+            kwargs = self._inject_options(kwargs, state, cfg_id)
 
         obs, info = normalize_reset_out(self.env.reset(**kwargs))
         if inject and exists(self.set_state_fn):
             obs = self._apply_set_state(state, cfg_id, obs)
 
+        self.current_config_ids, self.current_states = ids, states
         self._done_since_reset[:] = False
-        return obs, {**(info if isinstance(info, dict) else {}), 'sgs_config_id': self._ids()}
+        return obs, self._with_config_id(info, self._ids())
 
     def step(self, action):
         obs, reward, terminated, truncated, info = normalize_step_out(self.env.step(action))
-        info = {**(info if isinstance(info, dict) else {}), 'sgs_config_id': self._ids()}
+        info = self._with_config_id(info, self._ids())
 
         if exists(self.harvest_fn):
             harvested = call_hook(self.harvest_fn, obs, reward, terminated, truncated, info)
@@ -961,26 +1092,27 @@ class SGSWrapper(EnvWrapper):
         success = self._per_env(call_hook(self.success_fn, obs, reward, terminated, truncated, info), np.float32)
         self.sampler.update(self.current_config_ids[newly_done], success[newly_done])
 
-        if self.enabled and self.autoresets:
+        if self.autoresets:
             for i in np.flatnonzero(newly_done):
                 obs = self._reseed(int(i), obs)
 
         return obs, reward, terminated, truncated, info
 
     def _reseed(self, i: int, obs):
-        state, cfg_id = self.sampler.sample()
+        state, cfg_id = self.sampler.sample() if self.enabled else (None, -1)
 
         if not exists(state):
-            self.current_config_ids[i], self.current_states[i] = -1, None
-            return self._reset_slot(i, obs)[1] if self._owns_reset else obs
-
-        if exists(self.set_state_fn):
-            ok, obs = True, self._apply_set_state(state, cfg_id, obs)
+            ok, obs = self._reset_slot(i, obs) if self._owns_reset else (False, obs)
+        elif exists(self.set_state_fn):
+            ok, obs = self._reset_slot(i, obs) if self._owns_reset else (True, obs)
+            if ok:
+                obs = self._apply_set_state(state, cfg_id, obs)
         else:
             ok, obs = self._reset_slot(i, obs, options = self._options(state, cfg_id))
 
-        self.current_config_ids[i] = cfg_id if ok else -1
-        self.current_states[i] = state if ok else None
+        self.current_config_ids[i] = cfg_id if (ok and exists(state)) else -1
+        self.current_states[i] = state if (ok and exists(state)) else None
+        self._done_since_reset[i] = False
         return obs
 
 # aliases
