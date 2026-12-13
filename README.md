@@ -360,12 +360,12 @@ obs, _ = env.reset()
 for _ in range(16):
     obs, _, term, trunc, _ = env.step(torch.randn(1, 1))
 
-batch = interceptor.sample_lower_chunks(batch_size = 8, chunk_len = 4)   # batch.obs, batch.actions, batch.mask
+batch = interceptor.sample_lower_chunks(batch_size = 8, chunk_len = 4)   # batch.obs, batch.actions, batch.terminated, batch.truncated, batch.success, batch.mask
 
 # stage 2 - expose the learned latent space to the actor (records higher_buffer and paired_buffer)
 env.passthrough = False
 obs, reward, term, trunc, info = env.step(torch.randn(1, 4))
-paired = interceptor.sample_paired(batch_size = 1)                       # pairs higher_action with lower substeps
+paired = interceptor.sample_paired(batch_size = 1)                       # pairs higher_action (and success) with lower substeps (and lower_success)
 ```
 
 For state-conditioned variable horizons, mid-chunk replanning, closed-loop options, and multi-level hierarchies:
@@ -563,7 +563,7 @@ Pass wrappers as strings (default config) or `(name, dict)` tuples (custom confi
 
 | Wrapper | What it does |
 |---|---|
-| `standardize` | Normalizes any sim's `step`/`reset` signatures, vectorization, and autoreset into `(obs, reward, terminated, truncated, info)`. Applied automatically. |
+| `standardize` | Normalizes any sim's `step`/`reset` signatures, vectorization, autoreset, and `info['success']` into `(obs, reward, terminated, truncated, info)`. Applied automatically. |
 | `time_limit` | Caps episodes, sets `truncated=True`. `('time_limit', dict(max_timesteps=200))` |
 | `done_tracker` | Tracks per-env `episode_lengths`, exposes `env.all_done` / `env.needs_reset`. |
 | `pad_episodes` | Standardizes padding for uneven vectorized episodes: done envs emit zeros (float/int) / `False` (bool) obs, and rewards are zeroed from the step after termination onward (the terminating step's own reward is the real terminal transition reward and is preserved). Applied automatically to vectorized envs. Works for autoreset (Isaac, gymnasium) and non-autoreset (pufferlib, maniskill) envs alike. |
@@ -580,6 +580,8 @@ Pass wrappers as strings (default config) or `(name, dict)` tuples (custom confi
 | `sgs` | Adaptive frontier curriculum over reset configs. `('sgs', dict(configs = configs, frontier_success_rate = 0.5, kernel_sharpness = 2.))` |
 
 Every env emits the same contract: obs `torch.float32`, rewards `torch.float32`, `terminated`/`truncated` `torch.bool`. `env.seed(n)` works on every sim.
+
+When the underlying simulator reports task success — via `info['success']`, `info['is_success']`, `info['solved']` (MyoSuite), `info['task_success']` / `info['episode_success']` / `info['goal_achieved']` / `info['reached_goal']`, nested `info['done']['success']` (OmniGibson), `info['episode']` / `info['metrics']` / `info['extras']`, Gymnasium / ManiSkill `info['final_info']` (including `SAME_STEP` autoreset merging), or zero-arg `is_success()` / `check_success()` / `_check_success()` probes (RoboMimic, LIBERO, Robosuite) — it is standardized into a canonical boolean `info['success']` matching `terminated`'s shape, dtype, and device (preserving original keys and omitting `info['success']` on envs without a success signal). `has_success`, `maybe_get_success`, and `get_success` expose the same extraction directly, and `LatentActionWrapper`'s `StreamBuffer` (`ChunkBatch.success`), `PairedBuffer` (`PairedBatch.success` / `lower_success`), and `LatentStepTrace.lower_success` record it alongside `terminated` and `truncated` so learners can distinguish successful terminations from failures.
 
 Terminated envs are uniformly padded (zeros / `False` obs; rewards zeroed only after the terminating step, so the terminal transition's reward is never lost), and `info['final_observation']` — the true terminal obs, frozen per env and re-emitted while the env stays done — is always present once any env has terminated, with `info['_final_observation']` masking which envs it applies to. `env.is_done` always reflects the per-env done mask.
 

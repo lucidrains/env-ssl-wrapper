@@ -356,6 +356,359 @@ def mark_terminal_obs(info, obs, dones, is_vector):
         info['final_observation'] = obs
         info['_final_observation'] = True
 
+# success standardization — normalizes heterogeneous simulator conventions
+# (success, is_success, solved, task_success, done['success'], episode['is_success'],
+# metrics['success'], extras['success'], final_info, robomimic is_success(), robosuite _check_success())
+# into canonical boolean `info['success']` matching `terminated`
+
+SUCCESS_INFO_KEYS = (
+    'success',
+    'is_success',
+    'task_success',
+    'episode_success',
+    'solved',
+    'goal_achieved',
+    'reached_goal',
+)
+
+SUCCESS_NESTED_DICTS = (
+    'done',
+    'episode',
+    'metrics',
+    'extras',
+)
+
+SUCCESS_ENV_METHODS = (
+    'is_success',
+    'check_success',
+    '_check_success',
+)
+
+def _as_bool_leaf(val):
+    if not exists(val) or isinstance(val, (str, bytes, dict, set)):
+        return None
+
+    if is_tensor(val):
+        if val.is_complex():
+            return None
+        if val.dtype == torch.bool:
+            return val
+        return (val > 0.5) if val.is_floating_point() else (val != 0)
+
+    try:
+        arr = np.asarray(val)
+    except Exception:
+        return None
+
+    if arr.dtype.kind not in 'biuf':
+        return None
+
+    if arr.dtype.kind == 'b':
+        return arr.astype(bool, copy = False)
+    if arr.dtype.kind == 'f':
+        return arr > 0.5
+    return arr != 0
+
+def _align_bool_mask(mask, target, is_vec: bool):
+    m = _as_bool_leaf(mask)
+    if not exists(m):
+        return None
+
+    if m.ndim == 2 and m.shape[-1] == 1:
+        m = m[..., 0]
+
+    if is_vec:
+        n = target.shape[0]
+        if m.ndim == 0 and n == 1:
+            m = m.reshape(1)
+        if m.ndim != 1 or m.shape[0] != n:
+            return None
+    else:
+        sz = m.numel() if is_tensor(m) else m.size
+        if sz != 1:
+            return None
+        m = m.reshape(())
+
+    if is_tensor(target) and not is_tensor(m):
+        m = torch.as_tensor(m, device = target.device, dtype = torch.bool)
+    elif is_tensor(m) and not is_tensor(target):
+        m = m.detach().cpu().numpy().astype(bool, copy = False)
+
+    return m
+
+def _coerce_success_value(val, *, is_vector: bool | None = None, batch_size: int | None = None, masks = ()):
+    if isinstance(val, dict):
+        val = first_existing(val, 'task', *SUCCESS_INFO_KEYS)
+        if not exists(val):
+            return None
+
+    b = _as_bool_leaf(val)
+    if not exists(b):
+        return None
+
+    if b.ndim == 2 and b.shape[-1] == 1:
+        b = b[..., 0]
+
+    is_vec = (b.ndim >= 1) if not exists(is_vector) else bool(is_vector)
+
+    if is_vec:
+        if b.ndim == 0:
+            if batch_size == 1:
+                b = b.reshape(1)
+            else:
+                return None
+        if b.ndim != 1:
+            return None
+        if exists(batch_size) and b.shape[0] != batch_size:
+            return None
+        present = torch.ones_like(b, dtype = torch.bool) if is_tensor(b) else np.ones_like(b, dtype = bool)
+    else:
+        if b.ndim > 0:
+            sz = b.numel() if is_tensor(b) else b.size
+            if sz != 1:
+                return None
+            b = b.reshape(())
+        present = torch.ones((), device = b.device, dtype = torch.bool) if is_tensor(b) else np.bool_(True)
+
+    for raw_mask in masks:
+        if not exists(raw_mask):
+            continue
+        m = _align_bool_mask(raw_mask, b, is_vec)
+        if exists(m):
+            present = present & m
+            b = b & m
+
+    if not any_true(present):
+        return None
+
+    return b, present
+
+def _extract_success_from_dict(info, *, is_vector: bool | None = None, batch_size: int | None = None, outer_mask = None):
+    for key in SUCCESS_INFO_KEYS:
+        if key in info and exists(info[key]):
+            res = _coerce_success_value(
+                info[key],
+                is_vector = is_vector,
+                batch_size = batch_size,
+                masks = (outer_mask, info.get(f'_{key}')),
+            )
+            if exists(res):
+                return res
+
+    for ns in SUCCESS_NESTED_DICTS:
+        sub = info.get(ns)
+        if not isinstance(sub, dict):
+            continue
+        ns_mask = info.get(f'_{ns}')
+        for key in SUCCESS_INFO_KEYS:
+            if key in sub and exists(sub[key]):
+                res = _coerce_success_value(
+                    sub[key],
+                    is_vector = is_vector,
+                    batch_size = batch_size,
+                    masks = (outer_mask, ns_mask, sub.get(f'_{key}')),
+                )
+                if exists(res):
+                    return res
+
+    return None, None
+
+def _extract_final_info_success(info, *, is_vector: bool | None = None, batch_size: int | None = None):
+    final_info = info.get('final_info')
+    if not exists(final_info):
+        return None, None
+
+    final_mask = info.get('_final_info')
+
+    if isinstance(final_info, dict):
+        return _extract_success_from_dict(
+            final_info,
+            is_vector = is_vector,
+            batch_size = batch_size,
+            outer_mask = final_mask,
+        )
+
+    if is_vector is not False and isinstance(final_info, (list, tuple, np.ndarray)):
+        if isinstance(final_info, np.ndarray) and final_info.ndim != 1:
+            return None, None
+
+        n = len(final_info)
+        if n == 0 or (exists(batch_size) and n != batch_size):
+            return None, None
+
+        fm_np = None
+        if exists(final_mask):
+            fm_leaf = _as_bool_leaf(final_mask)
+            if exists(fm_leaf):
+                fm_flat = to_numpy(fm_leaf).reshape(-1)
+                if fm_flat.size == n:
+                    fm_np = fm_flat
+
+        vals = np.zeros(n, dtype = bool)
+        pres = np.zeros(n, dtype = bool)
+        tensor_dev = None
+
+        for i, item in enumerate(final_info):
+            if exists(fm_np) and not bool(fm_np[i]):
+                continue
+            if not isinstance(item, dict):
+                continue
+            v_i, _ = _extract_success_from_dict(item, is_vector = False)
+            if exists(v_i):
+                if is_tensor(v_i) and not exists(tensor_dev):
+                    tensor_dev = v_i.device
+                vals[i] = bool(to_numpy(v_i).item())
+                pres[i] = True
+
+        if pres.any():
+            if exists(tensor_dev):
+                return (
+                    torch.as_tensor(vals, device = tensor_dev, dtype = torch.bool),
+                    torch.as_tensor(pres, device = tensor_dev, dtype = torch.bool),
+                )
+            return vals, pres
+
+    return None, None
+
+def _format_success_like(val, *, is_vector: bool | None = None, like = None):
+    if exists(like):
+        like_is_tensor = is_tensor(like)
+        like_ndim = like.ndim if like_is_tensor else np.asarray(like).ndim
+        is_vec = bool(is_vector) if exists(is_vector) else (like_ndim >= 1)
+
+        if like_is_tensor:
+            t = val.to(device = like.device, dtype = torch.bool) if is_tensor(val) else torch.as_tensor(val, device = like.device, dtype = torch.bool)
+            return t.reshape(-1) if is_vec else t.reshape(())
+
+        arr = to_numpy(val).astype(bool, copy = False)
+        return arr.reshape(-1) if is_vec else bool(arr.item())
+
+    if is_tensor(val):
+        return val.bool()
+
+    arr = np.asarray(val, dtype = bool)
+    return arr if (is_vector or arr.ndim > 0) else bool(arr.item())
+
+def maybe_get_success(info, *, is_vector: bool | None = None, batch_size: int | None = None, like = None):
+    if not isinstance(info, dict) or not info:
+        return None
+
+    if exists(like):
+        like_ndim = like.ndim if is_tensor(like) else np.asarray(like).ndim
+        if not exists(is_vector):
+            is_vector = like_ndim >= 1
+        if not exists(batch_size) and is_vector and like_ndim >= 1:
+            batch_size = int(like.shape[0] if is_tensor(like) else np.asarray(like).shape[0])
+
+    top_val, top_pres = _extract_success_from_dict(info, is_vector = is_vector, batch_size = batch_size)
+
+    fin_is_vec = is_vector
+    fin_batch = batch_size
+    if not exists(fin_is_vec) and exists(top_val):
+        fin_is_vec = top_val.ndim >= 1
+        if fin_is_vec and not exists(fin_batch):
+            fin_batch = int(top_val.shape[0])
+
+    fin_val, fin_pres = _extract_final_info_success(info, is_vector = fin_is_vec, batch_size = fin_batch)
+
+    if not exists(top_val) and not exists(fin_val):
+        return None
+
+    if exists(fin_val) and exists(top_val):
+        if is_tensor(top_val) or is_tensor(fin_val):
+            dev = top_val.device if is_tensor(top_val) else fin_val.device
+            tv = top_val.to(device = dev, dtype = torch.bool) if is_tensor(top_val) else torch.as_tensor(top_val, device = dev, dtype = torch.bool)
+            fv = fin_val.to(device = dev, dtype = torch.bool) if is_tensor(fin_val) else torch.as_tensor(fin_val, device = dev, dtype = torch.bool)
+            fp = fin_pres.to(device = dev, dtype = torch.bool) if is_tensor(fin_pres) else torch.as_tensor(fin_pres, device = dev, dtype = torch.bool)
+            merged = torch.where(fp, fv, tv)
+        else:
+            merged = np.where(np.asarray(fin_pres, dtype = bool), np.asarray(fin_val, dtype = bool), np.asarray(top_val, dtype = bool))
+    else:
+        merged = fin_val if exists(fin_val) else top_val
+
+    return _format_success_like(merged, is_vector = is_vector, like = like)
+
+def has_success(info, *, is_vector: bool | None = None, batch_size: int | None = None, like = None) -> bool:
+    return exists(maybe_get_success(info, is_vector = is_vector, batch_size = batch_size, like = like))
+
+def get_success(info, default = None, *, is_vector: bool | None = None, batch_size: int | None = None, like = None):
+    succ = maybe_get_success(info, is_vector = is_vector, batch_size = batch_size, like = like)
+
+    if exists(succ):
+        return succ
+
+    if exists(default):
+        return default
+
+    raise KeyError("no 'success' signal found in info")
+
+def maybe_transform_success(info, fn):
+    if not isinstance(info, dict):
+        return info
+
+    if 'success' in info and exists(info['success']):
+        info['success'] = fn(info['success'])
+
+    if isinstance(info.get('lower_info'), dict):
+        maybe_transform_success(info['lower_info'], fn)
+
+    return info
+
+def _takes_no_required_args(fn) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+
+    return all(
+        p.default is not inspect.Parameter.empty or p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        for p in sig.parameters.values()
+    )
+
+def find_success_probe(env):
+    seen = set()
+    targets = [env, get_attr(env, 'unwrapped')]
+
+    for target in targets:
+        if not exists(target) or id(target) in seen:
+            continue
+        seen.add(id(target))
+
+        for method_name in SUCCESS_ENV_METHODS:
+            fn = get_attr(target, method_name)
+            if callable(fn) and _takes_no_required_args(fn):
+                return fn
+
+    return None
+
+def standardize_success(info, terminated, is_vector: bool, *, probe = None):
+    if not isinstance(info, dict):
+        return None
+
+    succ = maybe_get_success(info, is_vector = is_vector, like = terminated)
+
+    if not exists(succ) and callable(probe):
+        try:
+            raw = probe()
+        except Exception:
+            raw = None
+
+        if exists(raw):
+            batch_size = None
+            if is_vector:
+                term_shape = terminated.shape if is_tensor(terminated) else np.asarray(terminated).shape
+                if len(term_shape) >= 1:
+                    batch_size = int(term_shape[0])
+
+            res = _coerce_success_value(raw, is_vector = is_vector, batch_size = batch_size)
+            if exists(res):
+                succ = _format_success_like(res[0], is_vector = is_vector, like = terminated)
+
+    if exists(succ):
+        info['success'] = succ
+
+    return succ
+
 # SMDP telemetry keys emitted by LatentActionWrapper (always gated on 'duration' in info)
 
 SMDP_FLOAT_INFO_KEYS = ('duration', 'discount', 'raw_reward', 'last_reward')

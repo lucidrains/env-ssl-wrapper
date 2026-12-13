@@ -19,6 +19,7 @@ from .helpers import (
     is_vectorized,
     maybe_transform_final_observation,
     maybe_transform_smdp_info,
+    maybe_transform_success,
 )
 
 # helper functions
@@ -211,6 +212,7 @@ class AutoBatchedWrapper(EnvWrapper):
         obs, reward, terminated, truncated = (maybe_expand_dim(t) for t in (obs, reward, terminated, truncated))
         maybe_transform_final_observation(info, maybe_expand_dim)
         maybe_transform_smdp_info(info, maybe_expand_dim)
+        maybe_transform_success(info, maybe_expand_dim)
 
         return obs, reward, terminated, truncated, info
 

@@ -13,11 +13,13 @@ from .helpers import (
     SMDP_BOOL_INFO_KEYS,
     SMDP_FLOAT_INFO_KEYS,
     SMDP_INT_INFO_KEYS,
+    _as_bool_leaf,
     exists,
     get_adapter,
     is_foreign_array,
     is_scalar,
     maybe_transform_final_observation,
+    maybe_transform_success,
     unpack_vector_observations,
 )
 
@@ -140,6 +142,12 @@ class TensorWrapper(EnvWrapper):
         for key in FINAL_OBSERVATION_MASK_KEYS:
             if key in info:
                 info[key] = contract(self.cast(info[key]))
+
+        def cast_success(val):
+            b = _as_bool_leaf(val)
+            return self.to_contract(b, to_float = False) if exists(b) else val
+
+        maybe_transform_success(info, cast_success)
 
         self.cast_smdp_info(info)
 

@@ -19,6 +19,7 @@ from ..standardize.helpers import (
     env_autoresets,
     env_takes_torch,
     exists,
+    find_success_probe,
     first_existing,
     get_adapter,
     get_attr,
@@ -29,6 +30,7 @@ from ..standardize.helpers import (
     normalize_step_out,
     safe_close,
     stack_trees,
+    standardize_success,
     to_numpy,
     truthy_attr,
     zero_leaf,
@@ -247,6 +249,8 @@ def _pack_vec_step(obs_list, rewards, terms, truncs, infos, finals, sub_frames =
         info['substep_frames'] = sub_frames
 
     if use_torch:
+        if 'success' in info and exists(info['success']):
+            info['success'] = as_tensor(to_numpy(info['success']), device = dev, dtype = torch.bool)
         reward_t = stack([as_tensor(r, device = dev, dtype = torch.float32) for r in rewards])
         return (
             obs_stacked,
@@ -271,6 +275,7 @@ def _step_sub_envs(
     mode_name: str = 'SAME_STEP',
     autoreset_flags = None,
     obs_cache = None,
+    success_probes = None,
 ):
     idx = [int(i) for i in indices]
     if not takes_torch:
@@ -296,6 +301,8 @@ def _step_sub_envs(
             autoreset_flags[env_i] = False
         else:
             obs_i, r_i, term_i, trunc_i, info_i = normalize_step_out(sub_env.step(act))
+            probe_i = success_probes[env_i] if exists(success_probes) else find_success_probe(sub_env)
+            standardize_success(info_i, term_i, False, probe = probe_i)
             if isinstance(info_i, dict) and 'substep_frames' in info_i:
                 sub_frames.extend(info_i['substep_frames'])
 
@@ -374,6 +381,7 @@ class _SubEnvList:
         self.observation_space = self.single_observation_space
         self._is_discrete = action_space_is_discrete(self.single_action_space)
         self._takes_torch = any(env_takes_torch(e) or truthy_attr(get_attr(e, 'is_latent_wrapper')) for e in self.envs)
+        self._success_probes = [find_success_probe(e) for e in self.envs]
 
     def seed(self, seed: int | None):
         if not exists(seed):
@@ -413,6 +421,7 @@ class _SubEnvList:
             single_space = self.single_action_space,
             takes_torch = self._takes_torch,
             mode_name = 'SAME_STEP' if self.autoresets else 'DISABLED',
+            success_probes = self._success_probes,
         )
 
     def step(self, actions):

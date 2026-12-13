@@ -27,6 +27,7 @@ class ChunkBatch(NamedTuple):
     durations: Tensor     # (B, H) float
     valid_lens: Tensor    # (B,) long in [1, H]
     mask: Tensor          # (B, H) bool (True where k < valid_lens)
+    success: Tensor       # (B, H) bool
 
 class PairedBatch(NamedTuple):
     obs: Any
@@ -46,14 +47,16 @@ class PairedBatch(NamedTuple):
     lower_durations: Tensor
     step_mask: Tensor
     executed_steps: Tensor
+    success: Tensor
+    lower_success: Tensor
 
 _PAIRED_STEP_FIELDS = {
     'lower_obs', 'lower_actions', 'lower_next_obs',
     'lower_rewards', 'lower_terminated', 'lower_truncated',
-    'lower_durations', 'step_mask',
+    'lower_success', 'lower_durations', 'step_mask',
 }
 
-_TIMELINE_KEYS = ('obs', 'actions', 'next_obs', 'rewards', 'terminated', 'truncated', 'durations')
+_TIMELINE_KEYS = ('obs', 'actions', 'next_obs', 'rewards', 'terminated', 'truncated', 'success', 'durations')
 
 # replay & trajectory window buffers
 
@@ -164,6 +167,9 @@ class StreamBuffer:
         if not ids:
             return
 
+        if 'success' not in sub_data:
+            sub_data = {**sub_data, 'success': torch.zeros_like(sub_data['terminated'], dtype = torch.bool)}
+
         needed = max(int(num_envs_hint), max(ids) + 1)
         sample_seq = {k: tree_map(lambda x: x[0, :1], sub_data[k]) for k in _TIMELINE_KEYS}
         self._ensure_storage(sample_seq, needed)
@@ -186,9 +192,11 @@ class StreamBuffer:
         truncated: Tensor,
         durations: Tensor,
         *,
+        success: Tensor | None = None,
         num_envs_hint: int = 1
     ):
         add_step_dim = lambda t: tree_map(lambda x: rearrange(x, 'b ... -> b 1 ...'), to_cpu_tree(t))
+        succ_t = success.detach().cpu().bool() if exists(success) else torch.zeros_like(terminated.detach().cpu(), dtype = torch.bool)
         step_data = dict(
             obs = add_step_dim(obs),
             actions = add_step_dim(actions),
@@ -196,6 +204,7 @@ class StreamBuffer:
             rewards = rearrange(rewards.detach().cpu().float(), 'b -> b 1'),
             terminated = rearrange(terminated.detach().cpu().bool(), 'b -> b 1'),
             truncated = rearrange(truncated.detach().cpu().bool(), 'b -> b 1'),
+            success = rearrange(succ_t, 'b -> b 1'),
             durations = rearrange(durations.detach().cpu().float(), 'b -> b 1'),
         )
         self.append_sequences(env_ids, step_data, [1] * len(env_ids), num_envs_hint = num_envs_hint)
@@ -210,6 +219,7 @@ class StreamBuffer:
         terminated = None,
         truncated = None,
         dones = None,
+        success = None,
         durations = None,
     ):
         obs_cpu = to_cpu_tree(obs)
@@ -225,6 +235,7 @@ class StreamBuffer:
             rewards = to_cpu_tree(rewards).float() if exists(rewards) else zeros((num_envs, steps), dtype = torch.float32),
             terminated = to_cpu_tree(term_in).bool() if exists(term_in) else zeros((num_envs, steps), dtype = torch.bool),
             truncated = to_cpu_tree(truncated).bool() if exists(truncated) else zeros((num_envs, steps), dtype = torch.bool),
+            success = to_cpu_tree(success).bool() if exists(success) else zeros((num_envs, steps), dtype = torch.bool),
             durations = to_cpu_tree(durations).float() if exists(durations) else ones((num_envs, steps), dtype = torch.float32),
         )
         self.append_sequences(range(num_envs), rollout, [steps] * num_envs, num_envs_hint = num_envs)
@@ -341,6 +352,7 @@ class StreamBuffer:
             durations = out['durations'],
             valid_lens = valid_lens,
             mask = mask,
+            success = out['success'],
         )
         return to_torch_tree(batch, device) if exists(device) else batch
 

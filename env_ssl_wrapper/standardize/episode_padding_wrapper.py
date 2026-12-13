@@ -150,7 +150,10 @@ class EpisodePaddingWrapper(EnvWrapper):
 
                 if not self.autoreset or self.pad_autoreset:
                     obs = tree_map(partial(zero_mask, mask = done_mask), obs)
-                    reward = zero_mask(reward, done_mask & ~newly, fill_scalar = 0.0)
+                    stale_done = done_mask & ~newly
+                    reward = zero_mask(reward, stale_done, fill_scalar = 0.0)
+                    if 'success' in info and exists(info['success']):
+                        info['success'] = zero_mask(info['success'], stale_done, fill_scalar = False)
 
                 info['final_observation'] = self._final_obs
                 info['_final_observation'] = back_to_mask_type(dones, done_mask)
@@ -199,7 +202,10 @@ class EpisodePaddingWrapper(EnvWrapper):
 
                 if not self.autoreset or self.pad_autoreset:
                     obs = tree_map(partial(zero_mask, mask = done_mask), obs)
-                    reward = zero_mask(reward, done_mask & ~newly, fill_scalar = 0.0)
+                    stale_done = done_mask & ~newly
+                    reward = zero_mask(reward, stale_done, fill_scalar = 0.0)
+                    if 'success' in info and exists(info['success']):
+                        info['success'] = zero_mask(info['success'], stale_done, fill_scalar = False)
 
                 info['final_observation'] = take_batch_indices(self._final_obs, idx)
                 info['_final_observation'] = back_to_mask_type(dones, done_mask)

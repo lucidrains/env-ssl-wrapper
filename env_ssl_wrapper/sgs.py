@@ -28,6 +28,7 @@ from env_ssl_wrapper.standardize.helpers import (
     first_existing,
     get_attr,
     is_vectorized,
+    maybe_get_success,
     normalize_reset_out,
     normalize_step_out,
     to_numpy,
@@ -93,7 +94,7 @@ def call_injected(fn: Callable, available: dict):
 
 def default_success_fn(obs, reward, terminated, truncated, info):
     if isinstance(info, dict):
-        succ = first_existing(info, 'is_success', 'success')
+        succ = maybe_get_success(info, like = terminated)
         if exists(succ):
             return succ
 
@@ -925,12 +926,20 @@ class SGSWrapper(EnvWrapper):
         options_key: str = 'reset_to_state',
         autoresets: bool | None = None,
         enabled: bool = True,
+        num_players: int = 1,
+        player_layout: str = 'stacked',
+        match_success_reduce: str | Callable = 'any',
         **sampler_kwargs,
     ):
         super().__init__(env)
 
         configs = configs if exists(configs) else reset_configs
         assert exists(configs), 'configs is required'
+        assert num_players >= 1, f'num_players must be >= 1, got {num_players}'
+        assert player_layout in ('stacked', 'interleaved'), f'player_layout must be stacked or interleaved, got {player_layout!r}'
+        assert callable(match_success_reduce) or match_success_reduce in ('any', 'max', 'all', 'min', 'mean'), (
+            f'match_success_reduce must be any/max/all/min/mean or callable, got {match_success_reduce!r}'
+        )
 
         self.sampler = configs if isinstance(configs, SGSSampler) else SGSSampler(configs, **sampler_kwargs)
         self.success_fn = success_fn if exists(success_fn) else default_success_fn
@@ -939,19 +948,27 @@ class SGSWrapper(EnvWrapper):
         self.harvest_fn = harvest_fn
         self.options_key = options_key
         self.enabled = enabled
+        self.num_players = int(num_players)
+        self.player_layout = player_layout
+        self.match_success_reduce = match_success_reduce
 
         self.num_envs = env_num_envs(env)
+        assert divisible_by(self.num_envs, self.num_players), (
+            f'num_envs ({self.num_envs}) must be divisible by num_players ({self.num_players})'
+        )
+        self.num_matches = self.num_envs // self.num_players
         self.is_vector = is_vectorized(env)
         env_autoreset = env_autoresets(env)
         self.autoresets = default(autoresets, env_autoreset)
         self._owns_reset = bool(self.autoresets) and not env_autoreset
 
-        self.current_config_ids = np.full(self.num_envs, -1, dtype = int)
-        self.current_states: list = [None] * self.num_envs
-        self._done_since_reset = np.zeros(self.num_envs, dtype = bool)
+        self.current_config_ids = np.full(self.num_matches, -1, dtype = int)
+        self.current_states: list = [None] * self.num_matches
+        self._done_since_reset = np.zeros(self.num_matches, dtype = bool)
 
     def __repr__(self) -> str:
-        return f'SGSWrapper(num_envs = {self.num_envs}, num_configs = {len(self.sampler)}, enabled = {self.enabled})'
+        extra = f', num_players = {self.num_players}' if self.num_players > 1 else ''
+        return f'SGSWrapper(num_envs = {self.num_envs}, num_configs = {len(self.sampler)}, enabled = {self.enabled}{extra})'
 
     @property
     def success_rates(self):
@@ -982,7 +999,7 @@ class SGSWrapper(EnvWrapper):
         return self.sampler.group_probs
 
     def _ids(self):
-        return self.current_config_ids.copy() if self.is_vector else int(self.current_config_ids[0])
+        return self.current_config_ids.copy() if (self.is_vector or self.num_players > 1) else int(self.current_config_ids[0])
 
     def _options(self, state, cfg_id) -> dict:
         return call_hook(self.reset_options_fn, state, cfg_id) if exists(self.reset_options_fn) else {self.options_key: state}
@@ -997,11 +1014,36 @@ class SGSWrapper(EnvWrapper):
         res = call_hook(self.set_state_fn, self.env, state, cfg_id, obs)
         return res if exists(res) else obs
 
-    def _per_env(self, x, dtype) -> np.ndarray:
+    def _match_stream_indices(self, match_idx: int) -> list[int]:
+        if self.num_players == 1:
+            return [match_idx]
+        if self.player_layout == 'stacked':
+            return [match_idx + p * self.num_matches for p in range(self.num_players)]
+        return [match_idx * self.num_players + p for p in range(self.num_players)]
+
+    def _to_match_grid(self, arr: np.ndarray) -> np.ndarray:
+        if self.player_layout == 'stacked':
+            return arr.reshape(self.num_players, self.num_matches).T
+        return arr.reshape(self.num_matches, self.num_players)
+
+    def _per_match(self, x, dtype, reduce_mode: str | Callable = 'any') -> np.ndarray:
         arr = to_numpy(x).astype(dtype).reshape(-1)
-        if arr.size == 1 and self.num_envs > 1:
-            return np.broadcast_to(arr, (self.num_envs,)).copy()
-        assert arr.size == self.num_envs, f'expected {self.num_envs} per-env values, got {arr.size}'
+        if arr.size == 1 and self.num_matches > 1:
+            return np.broadcast_to(arr, (self.num_matches,)).copy()
+        if arr.size == self.num_matches:
+            return arr
+        if self.num_players > 1 and arr.size == self.num_envs:
+            grid = self._to_match_grid(arr)
+            if callable(reduce_mode):
+                out = to_numpy(reduce_mode(grid)).astype(dtype).reshape(-1)
+                assert out.size == self.num_matches, f'match_success_reduce returned {out.size} values, expected {self.num_matches}'
+                return out
+            if reduce_mode in ('any', 'max'):
+                return grid.any(axis = 1) if dtype is bool else grid.max(axis = 1)
+            if reduce_mode in ('all', 'min'):
+                return grid.all(axis = 1) if dtype is bool else grid.min(axis = 1)
+            return grid.mean(axis = 1).astype(dtype)
+        assert arr.size == self.num_matches, f'expected {self.num_matches} (or {self.num_envs}) values, got {arr.size}'
         return arr
 
     def _reset_plan(self, options, single: bool):
@@ -1012,19 +1054,30 @@ class SGSWrapper(EnvWrapper):
             if single:
                 state, cfg_id = self.sampler.sample()
                 return state, int(cfg_id), exists(state)
-            states, ids = self.sampler.sample(batch_size = self.num_envs)
+            states, ids = self.sampler.sample(batch_size = self.num_matches)
             return list(states), np.asarray(ids, dtype = int), any(map(exists, states))
 
         cid = options.get('config_id', -1) if isinstance(options, dict) else -1
         if single:
             return None, int(cid), False
-        return [None] * self.num_envs, self._per_env(cid, int), False
+        return [None] * self.num_matches, self._per_match(cid, int, 'max'), False
+
+    def _write_match_obs(self, obs, slot_obs, match_idx: int):
+        if self.num_players == 1:
+            return write_slot_obs(obs, slot_obs, match_idx)
+
+        # In multi-player self-play, slot_obs has leading dim `num_players` (one obs per player in the match)
+        indices = self._match_stream_indices(match_idx)
+        for p, stream_idx in enumerate(indices):
+            p_obs = {k: v[p] for k, v in slot_obs.items()} if isinstance(slot_obs, dict) else slot_obs[p]
+            obs = write_slot_obs(obs, p_obs, stream_idx)
+        return obs
 
     def _reset_slot(self, i: int, obs, options: dict | None = None):
-        # reset slot i of the wrapped env and splice the fresh observation into obs
+        # reset match slot i of the wrapped env and splice fresh observation(s) into obs
         kwargs = dict(options = options) if exists(options) else {}
 
-        if self._owns_reset and self.num_envs == 1:
+        if self._owns_reset and self.num_matches == 1 and self.num_players == 1:
             out = normalize_reset_out(self.env.reset(**kwargs))
             return (True, out[0]) if exists(out) and exists(out[0]) else (False, obs)
 
@@ -1032,8 +1085,8 @@ class SGSWrapper(EnvWrapper):
         if not exists(out):
             return False, obs
 
-        batched = self.is_vector or bool(get_attr(self.env, 'is_auto_batched', False))
-        return True, write_slot_obs(obs, out[0], i) if batched else out[0]
+        batched = self.is_vector or self.num_players > 1 or bool(get_attr(self.env, 'is_auto_batched', False))
+        return True, self._write_match_obs(obs, out[0], i) if batched else out[0]
 
     def reset_at(self, index: int, seed = None, **kwargs):
         index = int(index)
@@ -1058,8 +1111,8 @@ class SGSWrapper(EnvWrapper):
     def reset(self, **kwargs):
         states, ids, inject = self._reset_plan(kwargs.get('options'), single = False)
 
-        state = states[0] if self.num_envs == 1 else states
-        cfg_id = int(ids[0]) if self.num_envs == 1 else ids
+        state = states[0] if (self.num_matches == 1 and self.num_players == 1) else states
+        cfg_id = int(ids[0]) if (self.num_matches == 1 and self.num_players == 1) else ids
 
         if inject and not exists(self.set_state_fn):
             kwargs = self._inject_options(kwargs, state, cfg_id)
@@ -1082,14 +1135,15 @@ class SGSWrapper(EnvWrapper):
             for cfg in filter(exists, harvested):
                 self.sampler.add_config(cfg)
 
-        done = self._per_env(dones_of(terminated, truncated), bool)
+        done = self._per_match(dones_of(terminated, truncated), bool, 'any')
         newly_done = done if self.autoresets else (done & ~self._done_since_reset)
         self._done_since_reset |= done
 
         if not newly_done.any():
             return obs, reward, terminated, truncated, info
 
-        success = self._per_env(call_hook(self.success_fn, obs, reward, terminated, truncated, info), np.float32)
+        raw_success = call_hook(self.success_fn, obs, reward, terminated, truncated, info)
+        success = self._per_match(raw_success, np.float32, self.match_success_reduce)
         self.sampler.update(self.current_config_ids[newly_done], success[newly_done])
 
         if self.autoresets:

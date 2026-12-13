@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-__version__ = '0.7.3'
+__version__ = '0.7.5'
 
 import sys as _sys
 

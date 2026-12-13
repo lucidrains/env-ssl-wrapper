@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from multiprocessing import get_context
 import numpy as np
+import torch
 from torch import is_tensor
 from torch.utils._pytree import tree_flatten, tree_map, tree_unflatten
 
@@ -13,6 +14,7 @@ from .helpers import (
     get_adapter,
     get_attr,
     instantiate_env,
+    maybe_get_success,
     normalize_reset_out,
     safe_close,
     stack_trees,
@@ -42,6 +44,16 @@ def merge_infos(infos):
             out[key] = stack_trees(vals)
         except Exception:
             out[key] = np.array(vals, dtype = object)
+
+    # preserve sparse per-env success signals even when only some slots emit them
+    # (e.g. environments that only report `success` / `is_success` on episode end)
+
+    if 'success' not in out:
+        slot_succ = [maybe_get_success(info, is_vector = False) for info in infos]
+        if any(exists(v) for v in slot_succ):
+            tensor_dev = next((v.device for v in slot_succ if is_tensor(v)), None)
+            arr = np.asarray([bool(to_numpy(v).item()) if exists(v) else False for v in slot_succ], dtype = bool)
+            out['success'] = torch.as_tensor(arr, device = tensor_dev, dtype = torch.bool) if exists(tensor_dev) else arr
 
     return out
 

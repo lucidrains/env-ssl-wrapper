@@ -1325,3 +1325,160 @@ def test_policy_interceptor_declarative_inputs_and_input_fn():
     assert info2['executed_steps'] == 2
     assert seen_custom == [((1, 9), 'custom'), ((1, 9), 'custom')]
     env2.close()
+
+# success storage in StreamBuffer, PairedBuffer, LatentStepTrace & nested hierarchies
+
+class OutcomeDiscEnv(gym.Env):
+    """Terminates or truncates at a fixed step with configurable success/failure outcome and info dialect."""
+
+    def __init__(self, terminate_at = None, truncate_at = None, succeed_at = None, key = 'success', nested_done = False, emit_on_reset = False):
+        super().__init__()
+        self.observation_space = gym.spaces.Box(-np.inf, np.inf, shape = (3,), dtype = np.float32)
+        self.action_space = gym.spaces.Discrete(4)
+        self.terminate_at = terminate_at
+        self.truncate_at = truncate_at
+        self.succeed_at = succeed_at
+        self.key = key
+        self.nested_done = nested_done
+        self.emit_on_reset = emit_on_reset
+        self.t = 0
+
+    def reset(self, *, seed = None, options = None):
+        super().reset(seed = seed)
+        self.t = 0
+        info = {self.key: False} if self.emit_on_reset else {}
+        return np.zeros(3, dtype = np.float32), info
+
+    def step(self, action):
+        self.t += 1
+        term = self.terminate_at == self.t
+        trunc = (not term) and (self.truncate_at == self.t)
+        succ = self.succeed_at == self.t
+        if self.nested_done:
+            info = {'done': {'success': succ}}
+        else:
+            info = {self.key: succ}
+        return np.full(3, float(self.t), dtype = np.float32), float(succ), term, trunc, info
+
+def test_latent_action_buffers_distinguish_success_vs_failure_termination_and_truncation():
+    bank = ActionBankInterceptor(np.array([[0, 1, 2, 3], [3, 2, 1, 0]], dtype = np.int64))
+
+    # 3 parallel envs:
+    # - slot 0: successful termination at step 2 (terminated=True, truncated=False, success=True)
+    # - slot 1: failure termination at step 3    (terminated=True, truncated=False, success=False)
+    # - slot 2: time-limit truncation at step 2  (terminated=False, truncated=True, success=False)
+    envs = [
+        OutcomeDiscEnv(terminate_at = 2, succeed_at = 2, key = 'success'),
+        OutcomeDiscEnv(terminate_at = 3, succeed_at = None, key = 'is_success'),
+        OutcomeDiscEnv(truncate_at = 2, succeed_at = None, nested_done = True),
+    ]
+    env = LatentActionWrapper(envs, bank, gamma = 0.99, trace_steps = True)
+    env.reset(seed = 0)
+
+    _, _, term, trunc, info = env.step([0, 0, 1])
+
+    assert term.tolist() == [True, True, False]
+    assert trunc.tolist() == [False, False, True]
+    assert info['success'].tolist() == [True, False, False]
+    assert info['executed_steps'].tolist() == [2, 3, 2]
+
+    # trace_steps exposes per-substep lower_success matching lower_terminated / lower_truncated
+    trace = info['latent_trace']
+    assert trace.lower_terminated.tolist() == [[False, True, False], [False, False, True], [False, False, False]]
+    assert trace.lower_truncated.tolist() == [[False, False, False], [False, False, False], [False, True, False]]
+    assert trace.lower_success.tolist() == [[False, True, False], [False, False, False], [False, False, False]]
+
+    # PairedBuffer records both macro-step `success` and per-substep `lower_success`
+    paired = bank.paired_data()
+    assert paired.terminated.tolist() == [True, True, False]
+    assert paired.truncated.tolist() == [False, False, True]
+    assert paired.success.dtype == torch.bool
+    assert paired.success.tolist() == [True, False, False]
+    assert paired.lower_success.dtype == torch.bool
+    assert paired.lower_success.tolist() == [[False, True, False], [False, False, False], [False, False, False]]
+
+    # Higher StreamBuffer records macro-step success alongside terminated / truncated
+    h_batch = bank.higher_chunks(1)
+    assert h_batch.terminated.squeeze(-1).tolist() == [True, True, False]
+    assert h_batch.truncated.squeeze(-1).tolist() == [False, False, True]
+    assert h_batch.success.dtype == torch.bool
+    assert h_batch.success.squeeze(-1).tolist() == [True, False, False]
+
+    # Lower StreamBuffer records exact per-substep success (and masks padded tails to False)
+    l_full = bank.lower_chunks(2, allow_partial = False)
+    assert l_full.success.dtype == torch.bool
+    # slot 0: [False, True]; slot 1: [False, False], [False, False]; slot 2: [False, False]
+    assert l_full.success.tolist() == [[False, True], [False, False], [False, False], [False, False]]
+    assert l_full.terminated.tolist() == [[False, True], [False, False], [False, True], [False, False]]
+    assert l_full.truncated.tolist() == [[False, False], [False, False], [False, False], [False, True]]
+
+    # Differentiating successful termination vs failure termination directly on sampled batches
+    succ_term = l_full.terminated & l_full.success
+    fail_term = l_full.terminated & ~l_full.success
+    assert succ_term.sum().item() == 1
+    assert fail_term.sum().item() == 1
+
+    l_partial = bank.lower_chunks(4, allow_partial = True)
+    assert (~l_partial.mask).any()
+    assert not l_partial.success[~l_partial.mask].any()
+
+    l_multi = bank.sample_lower_chunks(6, chunk_len = (1, 2))
+    assert l_multi.success.shape == (6, 2) and l_multi.success.dtype == torch.bool
+
+def test_latent_action_sync_vec_same_step_nested_hierarchy_and_offline_rollout_success():
+    # Gymnasium SyncVectorEnv SAME_STEP with reset clobbering top-level 'success' -> buffers still record True!
+    vec = SyncVectorEnv(
+        [
+            lambda: OutcomeDiscEnv(terminate_at = 2, succeed_at = 2, key = 'success', emit_on_reset = True),
+            lambda: OutcomeDiscEnv(terminate_at = 2, succeed_at = None, key = 'success', emit_on_reset = True),
+        ],
+        autoreset_mode = AutoresetMode.SAME_STEP,
+    )
+    bank = ActionBankInterceptor(np.array([[0, 1, 2]], dtype = np.int64))
+    env = StandardizeEnvWrapper(vec, interceptor = bank, latent_action_kwargs = dict(gamma = 0.99), device = 'cpu')
+    env.reset(seed = 0)
+
+    _, _, term, _, info = env.step(torch.tensor([0, 0]))
+    assert term.tolist() == [True, True]
+    assert torch.is_tensor(info['success']) and info['success'].dtype == torch.bool
+    assert info['success'].tolist() == [True, False]
+    assert bank.paired_data().success.tolist() == [True, False]
+    assert bank.paired_data().lower_success.tolist() == [[False, True], [False, False]]
+    env.close()
+
+    # 2-level stacked LatentActionWrapper OR-aggregates success across substeps (not averaged!)
+    l1_bank = ActionBankInterceptor(np.array([[0, 1]], dtype = np.int64))
+    l2_bank = ActionBankInterceptor(np.array([[0, 0]], dtype = np.int64))
+    lvl1 = LatentActionWrapper(OutcomeDiscEnv(terminate_at = 3, succeed_at = 3, key = 'is_success'), l1_bank, gamma = 0.99)
+    lvl2 = LatentActionWrapper(lvl1, l2_bank, gamma = 0.99)
+    lvl2.reset()
+
+    _, _, term2, _, info2 = lvl2.step(0)
+    assert term2 is True
+    assert info2['success'] is True
+    assert info2['lower_info']['success'] is True
+    assert l2_bank.paired_data().success.tolist() == [True]
+    assert l2_bank.paired_data().lower_success.tolist() == [[False, True]]
+    assert l1_bank.paired_data().success.tolist() == [False, True]
+
+    # Offline add_lower_rollout / add_higher_rollout with explicit success + backwards-compat without success
+    l1_bank.clear_buffers()
+    fake_obs = torch.zeros((1, 4, 3))
+    fake_acts = torch.tensor([[0, 1, 2, 3]])
+    fake_term = torch.tensor([[False, True, False, True]])
+    fake_succ = torch.tensor([[False, True, False, False]])
+    l1_bank.add_lower_rollout(fake_obs, fake_acts, terminated = fake_term, success = fake_succ)
+    chunks = l1_bank.lower_chunks(2)
+    assert chunks.terminated.tolist() == [[False, True], [False, True]]
+    assert chunks.success.tolist() == [[False, True], [False, False]]
+
+    # Envs without any success signal keep 'success' out of returned info and store False in buffers
+    plain_bank = ActionBankInterceptor(np.array([[0, 1]], dtype = np.int64))
+    plain_env = LatentActionWrapper(DiscStepEnv(terminate_at = 2), plain_bank)
+    plain_env.reset()
+    _, _, p_term, _, p_info = plain_env.step(0)
+    assert p_term is True
+    assert 'success' not in p_info
+    assert plain_bank.paired_data().success.tolist() == [False]
+    assert plain_bank.paired_data().lower_success.tolist() == [[False, False]]
+

@@ -14,6 +14,7 @@ from torch_einops_utils.shape import size
 
 from ..standardize.helpers import (
     EnvWrapper,
+    SUCCESS_INFO_KEYS,
     copy_tree,
     default,
     dones_of,
@@ -21,6 +22,7 @@ from ..standardize.helpers import (
     env_num_envs,
     env_takes_torch,
     exists,
+    find_success_probe,
     first_existing,
     get_adapter,
     get_attr,
@@ -31,9 +33,11 @@ from ..standardize.helpers import (
     is_vectorized,
     mark_terminal_obs,
     maybe_get_final_observation,
+    maybe_get_success,
     normalize_reset_out,
     normalize_step_out,
     stack_trees,
+    standardize_success,
     to_numpy,
     truthy_attr,
     zero_leaf,
@@ -75,6 +79,7 @@ class LatentStepTrace:
     step_mask: Any
     executed_steps: Any
     planned_steps: Any
+    lower_success: Any = None
 
     @property
     def num_substeps(self) -> int:
@@ -267,6 +272,7 @@ class LatentActionWrapper(EnvWrapper):
         self._takes_torch = env_takes_torch(env) or isinstance(env, (LatentActionWrapper, _SubEnvList))
         self._can_step_subset = (self.num_envs == 1) or can_step_at(env)
         self._inner_is_latent = self._check_inner_latent(env)
+        self._success_probe = find_success_probe(env)
 
         bind_space = getattr(self.interceptor, '_bind_inner_action_space', None)
         if callable(bind_space):
@@ -508,6 +514,7 @@ class LatentActionWrapper(EnvWrapper):
             obs, r, term, trunc, info = normalize_step_out(self.env.step(single_act))
             info = dict(info) if isinstance(info, dict) else {}
             mark_terminal_obs(info, obs, dones_of(term, trunc), False)
+            standardize_success(info, term, False, probe = self._success_probe)
             if has_final_observation(info):
                 info['final_observation'] = expand_single_tree(maybe_get_final_observation(info))
             return expand_single_tree(obs), r, term, trunc, info
@@ -517,6 +524,7 @@ class LatentActionWrapper(EnvWrapper):
         info = dict(info) if isinstance(info, dict) else {}
         if not isinstance(self.env, (EnvWrapper, _SubEnvList)):
             mark_terminal_obs(info, obs, dones_of(term, trunc), self.is_vector)
+        standardize_success(info, term, True, probe = self._success_probe if is_all else None)
         return obs, r, term, trunc, info
 
     def _out(self, val, *, full_step: bool = True):
@@ -655,11 +663,12 @@ class LatentActionWrapper(EnvWrapper):
             rewards = zeros((m, max_steps), dtype = torch.float32),
             terminated = zeros((m, max_steps), dtype = torch.bool),
             truncated = zeros((m, max_steps), dtype = torch.bool),
+            success = zeros((m, max_steps), dtype = torch.bool),
             durations = zeros((m, max_steps), dtype = torch.float32),
             mask = zeros((m, max_steps), dtype = torch.bool),
         )
 
-    def _write_substep(self, sub: dict[str, Any], k: int, rows_t: Tensor, obs_before, step_true_next, act_k: Tensor, r_t: Tensor, term_t: Tensor, trunc_t: Tensor, dur_t: Tensor):
+    def _write_substep(self, sub: dict[str, Any], k: int, rows_t: Tensor, obs_before, step_true_next, act_k: Tensor, r_t: Tensor, term_t: Tensor, trunc_t: Tensor, succ_t: Tensor, dur_t: Tensor):
         act_cpu = act_k.detach().cpu()
         step_vals = dict(
             obs = to_cpu_tree(obs_before),
@@ -668,6 +677,7 @@ class LatentActionWrapper(EnvWrapper):
             rewards = r_t,
             terminated = term_t,
             truncated = trunc_t,
+            success = succ_t,
             durations = dur_t,
             mask = ones(len(rows_t), dtype = torch.bool),
         )
@@ -685,6 +695,7 @@ class LatentActionWrapper(EnvWrapper):
         durations: Tensor,
         terms: Tensor,
         truncs: Tensor,
+        successes: Tensor,
         exec_steps: Tensor,
         trim_sub: dict[str, Any],
         is_passthrough: bool,
@@ -697,6 +708,7 @@ class LatentActionWrapper(EnvWrapper):
         self.interceptor.higher_buffer.append_step(
             idx, start_obs, higher_act_ic, out_rewards,
             final_true_obs, terms, truncs, durations,
+            success = successes,
             num_envs_hint = self.num_envs,
         )
 
@@ -718,6 +730,8 @@ class LatentActionWrapper(EnvWrapper):
             lower_durations = trim_sub['durations'],
             step_mask = trim_sub['mask'],
             executed_steps = exec_steps.clone(),
+            success = successes.clone(),
+            lower_success = trim_sub['success'],
         )
         self.interceptor.paired_buffer.append(paired_entry)
 
@@ -745,7 +759,7 @@ class LatentActionWrapper(EnvWrapper):
 
             vals, numeric_ok = [], True
             sum_mode = key in ('duration', 'raw_reward', 'executed_steps', 'planned_steps')
-            any_mode = key == 'aborted'
+            any_mode = key in ('aborted', *SUCCESS_INFO_KEYS)
 
             for step_dicts in slot_lower_infos:
                 if not step_dicts:
@@ -793,6 +807,7 @@ class LatentActionWrapper(EnvWrapper):
             step_mask = traced['mask'],
             executed_steps = info['executed_steps'],
             planned_steps = info['planned_steps'],
+            lower_success = traced['success'],
         )
 
     def _execute(self, indices, higher_action, *, full_step: bool, **kwargs):
@@ -846,8 +861,10 @@ class LatentActionWrapper(EnvWrapper):
             discount = ones(m, dtype = torch.float32)
             terms = zeros(m, dtype = torch.bool)
             truncs = zeros(m, dtype = torch.bool)
+            successes = zeros(m, dtype = torch.bool)
             aborts = zeros(m, dtype = torch.bool)
             active = ones(m, dtype = torch.bool)
+            has_success_signal = False
 
             slot_infos: list[dict] = [{} for _ in range(m)]
             slot_final_obs: list[Any] = [None for _ in range(m)]
@@ -921,6 +938,14 @@ class LatentActionWrapper(EnvWrapper):
                 step_done_t = step_term_t | step_trunc_t
                 step_r_t = as_tensor(to_numpy(step_r)).reshape(n_sub).float()
 
+                raw_succ = maybe_get_success(sub_info, is_vector = self.expects_batch, batch_size = n_sub)
+                if exists(raw_succ):
+                    has_success_signal = True
+                    step_succ_t = as_tensor(to_numpy(raw_succ)).bool().reshape(n_sub)
+                    successes[rows_t] |= step_succ_t
+                else:
+                    step_succ_t = zeros(n_sub, dtype = torch.bool)
+
                 sub_dur = as_tensor(to_numpy(sub_info['duration'])).reshape(n_sub).float() if 'duration' in sub_info else ones(n_sub)
                 sub_raw_r = as_tensor(to_numpy(sub_info['raw_reward'])).reshape(n_sub).float() if 'raw_reward' in sub_info else step_r_t
                 sub_last_r = as_tensor(to_numpy(sub_info['last_reward'])).reshape(n_sub).float() if 'last_reward' in sub_info else step_r_t
@@ -932,7 +957,7 @@ class LatentActionWrapper(EnvWrapper):
                     step_true_next = write_batch_indices(step_true_next, done_pos, take_batch_indices(f_obs_batch, done_pos))
 
                 if track_substeps:
-                    self._write_substep(sub, k, rows_t, obs_before_sub, step_true_next, act_k, step_r_t, step_term_t, step_trunc_t, sub_dur)
+                    self._write_substep(sub, k, rows_t, obs_before_sub, step_true_next, act_k, step_r_t, step_term_t, step_trunc_t, step_succ_t, sub_dur)
 
                 cur_obs = write_batch_indices(cur_obs, act_list, step_obs)
                 final_true_obs = write_batch_indices(final_true_obs, act_list, step_true_next)
@@ -948,7 +973,7 @@ class LatentActionWrapper(EnvWrapper):
                     per_slot = {
                         ik: (iv[pos] if (is_tensor(iv) or isinstance(iv, np.ndarray)) and iv.ndim >= 1 and iv.shape[0] == n_sub else iv)
                         for ik, iv in sub_info.items()
-                        if ik not in ('final_observation', '_final_observation', 'final_obs', '_final_obs')
+                        if ik not in ('final_observation', '_final_observation', 'final_obs', '_final_obs', 'final_info', '_final_info')
                     }
                     slot_infos[loc_i] = per_slot
                     if self._inner_is_latent:
@@ -995,7 +1020,7 @@ class LatentActionWrapper(EnvWrapper):
         if self.should_record:
             self._record_macro_step(
                 idx, start_obs, higher_act_ic, final_true_obs,
-                out_rewards, raw_rewards, durations, terms, truncs, exec_steps,
+                out_rewards, raw_rewards, durations, terms, truncs, successes, exec_steps,
                 trim_sub, is_passthrough,
             )
 
@@ -1029,6 +1054,9 @@ class LatentActionWrapper(EnvWrapper):
             ('aborted', aborts),
         ):
             info[k_m] = self._out(v_m, full_step = full_step)
+
+        if has_success_signal:
+            info['success'] = self._out(successes, full_step = full_step)
 
         if m == 1 and self.num_envs == 1 and full_step:
             info['chunk_length'] = int(exec_steps[0].item())

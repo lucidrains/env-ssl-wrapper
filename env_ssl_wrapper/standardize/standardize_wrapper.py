@@ -6,8 +6,10 @@ from .helpers import (
     default,
     dones_of,
     exists,
+    find_success_probe,
     instantiate_env,
     mark_terminal_obs,
+    standardize_success,
 )
 from .spaces import infer_observation_space
 
@@ -23,6 +25,7 @@ class StandardizeWrapper(EnvWrapper):
         super().__init__(env)
         self.adapter = default(adapter, get_adapter(env))
         self.is_vector = self.adapter.is_vectorized
+        self._success_probe = find_success_probe(self.env)
 
         # always expose single-env spaces
 
@@ -59,6 +62,7 @@ class StandardizeWrapper(EnvWrapper):
 
         dones = dones_of(terminated, truncated)
         mark_terminal_obs(info, obs, dones, self.is_vector)
+        standardize_success(info, terminated, self.is_vector, probe = self._success_probe)
 
         return obs, reward, terminated, truncated, info
 
@@ -71,5 +75,6 @@ class StandardizeWrapper(EnvWrapper):
 
         dones = dones_of(terminated, truncated)
         mark_terminal_obs(info, obs, dones, self.is_vector)
+        standardize_success(info, terminated, self.is_vector)
 
         return obs, reward, terminated, truncated, info

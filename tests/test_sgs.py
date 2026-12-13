@@ -1119,3 +1119,91 @@ def test_sgs_wrapper_owns_reset_with_set_state_fn():
 
     assert len(applied) >= 3
     assert int(env.counts.sum().item()) >= 3
+
+
+
+# self-play multi-player coupled matches
+
+class _SelfPlayVecEnv:
+    """Mock 2-player self-play batched env: M matches exposed as 2*M player streams."""
+
+    def __init__(self, num_matches: int = 4, layout: str = 'stacked'):
+        self.num_matches = num_matches
+        self.num_envs = 2 * num_matches
+        self.layout = layout
+        self.autoresets = False
+        self.difficulties = np.zeros(num_matches, dtype = np.float32)
+
+    def _obs(self):
+        if self.layout == 'stacked':
+            return np.concatenate([self.difficulties, -self.difficulties])[:, None]
+        return np.stack([self.difficulties, -self.difficulties], axis = 1).reshape(-1, 1)
+
+    def reset(self, *, seed = None, options = None):
+        if isinstance(options, dict) and 'reset_to_state' in options:
+            states = options['reset_to_state']
+            self.difficulties = np.asarray(states, dtype = np.float32).reshape(self.num_matches)
+        return self._obs(), {}
+
+    def reset_at(self, match_idx: int, seed = None, options = None):
+        if isinstance(options, dict) and 'reset_to_state' in options:
+            self.difficulties[match_idx] = float(options['reset_to_state'])
+        d = self.difficulties[match_idx]
+        return np.array([[d], [-d]], dtype = np.float32), {}
+
+    def step(self, actions):
+        # Player 0 scores (+1) when skill >= difficulty, player 1 scores 0 -> decisive match!
+        skill = float(np.asarray(actions).reshape(-1)[0])
+        p0_win = (skill >= self.difficulties).astype(np.float32)
+        p1_win = np.zeros(self.num_matches, dtype = np.float32)
+        if self.layout == 'stacked':
+            rew = np.concatenate([p0_win, p1_win])
+        else:
+            rew = np.stack([p0_win, p1_win], axis = 1).reshape(-1)
+        term = np.ones(self.num_envs, dtype = bool)
+        trunc = np.zeros(self.num_envs, dtype = bool)
+        return self._obs(), rew, term, trunc, {}
+
+
+@pytest.mark.parametrize('layout', ['stacked', 'interleaved'])
+def test_sgs_self_play_coupled_matches_and_any_reduction(layout):
+    bank = [0.2, 0.4, 0.6, 0.8]
+    raw = _SelfPlayVecEnv(num_matches = 4, layout = layout)
+    env = SGSWrapper(
+        raw,
+        bank,
+        num_players = 2,
+        player_layout = layout,
+        match_success_reduce = 'any',
+        success_fn = lambda obs, rew, term, trunc, info: rew > 0.5,
+        autoresets = True,
+        frontier_success_rate = 0.5,
+        kernel_sharpness = 4.,
+        window = 20,
+        seed = 0,
+    )
+
+    obs, info = env.reset()
+    assert env.num_matches == 4
+    assert len(env.current_config_ids) == 4
+    assert len(info['sgs_config_id']) == 4
+
+    # Both players in each match share the exact same sampled court difficulty
+    for m in range(4):
+        expected = bank[env.current_config_ids[m]]
+        if layout == 'stacked':
+            assert np.isclose(obs[m, 0], expected)
+            assert np.isclose(obs[4 + m, 0], -expected)
+        else:
+            assert np.isclose(obs[2 * m, 0], expected)
+            assert np.isclose(obs[2 * m + 1, 0], -expected)
+
+    # With skill=0.5, bank[0..1] (0.2, 0.4) have 100% decisive match success (NOT capped at 0.5!)
+    # and bank[2..3] (0.6, 0.8) have 0% match success.
+    for _ in range(30):
+        obs, rew, term, trunc, info = env.step(np.full((8, 1), 0.5, dtype = np.float32))
+
+    rates = env.success_rates
+    assert int(env.counts.sum().item()) == 30 * 4  # 1 update per match, not 2!
+    assert rates[0].item() > 0.99 and rates[1].item() > 0.99
+    assert rates[2].item() < 0.01 and rates[3].item() < 0.01

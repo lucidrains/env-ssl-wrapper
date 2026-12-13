@@ -23,6 +23,7 @@ from .standardize.helpers import (
     get_attr,
     is_array_like,
     is_vectorized,
+    maybe_get_success,
     normalize_reset_out,
     normalize_step_out,
     safe_close,
@@ -345,7 +346,20 @@ def episode_succeeded(ep_data, success_threshold):
 
     if isinstance(success_threshold, str):
         info = ep_data['info']
-        return bool(info.get(success_threshold, False)) if isinstance(info, dict) else False
+        if not isinstance(info, dict):
+            return False
+        if success_threshold in info:
+            val = info[success_threshold]
+        elif success_threshold in ('success', 'is_success'):
+            val = maybe_get_success(info, is_vector = False)
+        else:
+            val = False
+        if not exists(val):
+            return False
+        if is_tensor(val) or isinstance(val, np.ndarray):
+            arr = to_numpy(val)
+            return bool(arr.item()) if arr.size == 1 else bool(arr.any())
+        return bool(val)
 
     return ep_data['return_'] >= float(success_threshold)
 
