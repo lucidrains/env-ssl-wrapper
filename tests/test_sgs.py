@@ -1207,3 +1207,79 @@ def test_sgs_self_play_coupled_matches_and_any_reduction(layout):
     assert int(env.counts.sum().item()) == 30 * 4  # 1 update per match, not 2!
     assert rates[0].item() > 0.99 and rates[1].item() > 0.99
     assert rates[2].item() < 0.01 and rates[3].item() < 0.01
+
+def test_parse_bank_no_auto_name_collision_with_explicit_group_name():
+    from env_ssl_wrapper.sgs import parse_bank
+
+    bank = [
+        dict(name = 'group_1', configs = [0.1, 0.2]),
+        [0.3, 0.4],
+        [0.5, 0.6],
+    ]
+    leaves, root, groups = parse_bank(bank)
+    assert len(leaves) == 6
+    assert 'group_1' in groups
+    assert len(groups) == 4  # 3 child groups + root
+
+def test_sgs_write_match_obs_no_aliasing_and_nested_multiplayer():
+    class AliasingFinalObsVecEnv:
+        num_envs = 2
+        is_vector = True
+        autoresets = True
+
+        def reset(self, **kwargs):
+            return torch.tensor([[1., 1.], [2., 2.]]), {}
+
+        def reset_at(self, index, seed = None, options = None):
+            val = options['reset_to_state'] if isinstance(options, dict) and 'reset_to_state' in options else 9.
+            return torch.full((2,), float(val)), {}
+
+        def step(self, action):
+            obs = torch.tensor([[5., 5.], [6., 6.]])
+            # intentionally alias final_observation to the same tensor as obs
+            info = dict(final_observation = obs, _final_observation = torch.tensor([True, False]), is_success = torch.tensor([True, False]))
+            return obs, torch.ones(2), torch.tensor([True, False]), torch.zeros(2, dtype = torch.bool), info
+
+    env = SGSWrapper(AliasingFinalObsVecEnv(), [10., 20.], seed = 0)
+    env.reset()
+    obs, _, _, _, info = env.step(None)
+    # slot 0 was reseeded to 10 or 20, while aliased final_observation must stay untouched at 5.0
+    assert obs[0, 0].item() in (10., 20.)
+    assert torch.allclose(info['final_observation'][0], torch.tensor([5., 5.]))
+
+    # nested dict obs in multi-player self-play
+    class NestedSelfPlayEnv:
+        num_envs = 4
+        is_vector = True
+
+        def reset(self, **kwargs):
+            return dict(state = dict(pos = torch.zeros(4, 2))), {}
+
+        def reset_at(self, match_idx, seed = None, options = None):
+            val = float(options['reset_to_state'])
+            return dict(state = dict(pos = torch.tensor([[val, val], [-val, -val]]))), {}
+
+        def step(self, action):
+            return (
+                dict(state = dict(pos = torch.zeros(4, 2))),
+                torch.ones(4),
+                torch.tensor([True, False, True, False]),
+                torch.zeros(4, dtype = torch.bool),
+                {},
+            )
+
+    sp = SGSWrapper(NestedSelfPlayEnv(), [3., 4.], num_players = 2, autoresets = True, seed = 0)
+    sp.reset()
+    obs_sp, *_ = sp.step(None)
+    assert obs_sp['state']['pos'][0, 0].item() in (3., 4.)
+    assert obs_sp['state']['pos'][2, 0].item() == -obs_sp['state']['pos'][0, 0].item()
+
+def test_frontier_ignores_nan_entries_with_counts():
+    from env_ssl_wrapper import difficulty_frontier
+
+    p = torch.tensor([1.0, float('nan'), 0.0])
+    counts = torch.tensor([5, 5, 5])
+    diff = torch.tensor([0.1, 0.5, 0.5])
+    # the NaN replica at 0.5 must not count as 5 visited samples inflating level_c
+    star = difficulty_frontier(p, counts, diff, threshold = 0.25, min_count = 6, kernel = 1, fallback = 0.0)
+    assert star == pytest.approx(0.0)

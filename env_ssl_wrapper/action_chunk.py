@@ -18,9 +18,8 @@ from .standardize.helpers import (
     copy_tree,
     default,
     dones_of,
+    env_action_space,
     env_takes_torch,
-    first_existing,
-    get_adapter,
     get_attr,
     is_vectorized,
     normalize_reset_out,
@@ -177,7 +176,7 @@ class ActionChunkWrapper(EnvWrapper):
 
         # vectorized gym envs expose a batched action space - the single env space defines the chunk layout
 
-        action_space = default(first_existing(env, 'single_action_space', 'action_space'), get_adapter(env).action_space)
+        action_space = env_action_space(env)
         self.action_shape = tuple(get_attr(action_space, 'shape', ()) or ())
 
         self.expects_batch = is_vectorized(env)
@@ -238,6 +237,35 @@ class ActionChunkWrapper(EnvWrapper):
 
         return reduce(rewards, '... k -> ...', 'sum')
 
+    def _build_trace(self, actions, recorded, executed_len: int) -> ChunkTrace:
+        # obs / actions get an explicit time axis: (L, ...) for single envs,
+        # (num_envs, L, ...) for batched envs; scalar signals keep time last
+
+        time_axis = 1 if self.expects_batch else 0
+        num_envs = size(actions, 'b ... -> b') if is_tensor(actions) else actions.shape[0]
+        mask_shape = (num_envs, self.chunk_len) if self.expects_batch else (self.chunk_len,)
+        action_mask = actions.new_zeros(mask_shape, dtype = torch.bool) if is_tensor(actions) else np.zeros(mask_shape, dtype = bool)
+
+        if self.expects_batch:
+            action_mask[:, :executed_len] = True
+        else:
+            action_mask[:executed_len] = True
+
+        obs_steps, act_steps, rew_steps, term_steps, trunc_steps, done_steps, info_steps = recorded
+
+        return ChunkTrace(
+            next_observations = stack_trees(obs_steps, axis = time_axis),
+            actions = stack_trees(act_steps, axis = time_axis),
+            action_mask = action_mask,
+            rewards = stack_trees(rew_steps, axis = -1),
+            terminated = stack_trees(term_steps, axis = -1),
+            truncated = stack_trees(trunc_steps, axis = -1),
+            dones = stack_trees(done_steps, axis = -1),
+            infos = tuple(info_steps),
+            chunk_len = self.chunk_len,
+            executed_len = executed_len,
+        )
+
     def reset(self, **kwargs):
         return normalize_reset_out(self.env.reset(**kwargs))
 
@@ -256,41 +284,41 @@ class ActionChunkWrapper(EnvWrapper):
         actions = self._normalize_chunk(actions)
 
         rewards = []
-        trace = self.trace_steps
-
-        if trace:
-            trace_obs, trace_actions, trace_rewards = [], [], []
-            trace_terminated, trace_truncated, trace_dones = [], [], []
-            trace_infos = []
-
+        recorded = tuple([] for _ in range(7)) if self.trace_steps else None
         out = None
-        num_steps = 0
 
         for action in chunk_steps(actions):
             if not self.expects_batch:
                 action = rearrange(action, '1 ... -> ...')
 
             out = normalize_step_out(self.env.step(action))
-            step_reward = copy_leaf(out[1])
+            step_obs, raw_reward, step_term, step_trunc, step_info = out
+            step_reward = copy_leaf(raw_reward)
+            step_done = dones_of(step_term, step_trunc)
             rewards.append(step_reward)
-            num_steps += 1
 
-            if trace:
-                trace_obs.append(copy_tree(out[0]))
-                trace_actions.append(copy_tree(action))
-                trace_rewards.append(step_reward)
-                trace_terminated.append(copy_leaf(out[2]))
-                trace_truncated.append(copy_leaf(out[3]))
-                trace_dones.append(copy_tree(dones_of(out[2], out[3])))
-                trace_infos.append(copy_tree(out[4]))
+            if self.trace_steps:
+                for buf, val in zip(
+                    recorded,
+                    (
+                        copy_tree(step_obs),
+                        copy_tree(action),
+                        step_reward,
+                        copy_leaf(step_term),
+                        copy_leaf(step_trunc),
+                        copy_tree(step_done),
+                        copy_tree(step_info),
+                    ),
+                ):
+                    buf.append(val)
 
-            if any_true(dones_of(out[2], out[3])):
+            if any_true(step_done):
                 break
 
         obs, _, terminated, truncated, info = out
 
+        executed_len = len(rewards)
         rewards = stack_steps(rewards)
-        executed_len = num_steps
         reward = self._aggregate_rewards(rewards, executed_len)
 
         info = dict(info) if isinstance(info, dict) else {}
@@ -298,31 +326,7 @@ class ActionChunkWrapper(EnvWrapper):
         info['chunk_rewards'] = rewards
         info['discount'] = self.gamma ** executed_len
 
-        if trace:
-            # obs / actions get an explicit time axis: (L, ...) for single envs,
-            # (num_envs, L, ...) for batched envs; scalar signals keep time last
-            time_axis = 1 if self.expects_batch else 0
-
-            num_envs = size(actions, 'b ... -> b') if is_tensor(actions) else actions.shape[0]
-            mask_shape = (num_envs, self.chunk_len) if self.expects_batch else (self.chunk_len,)
-            action_mask = actions.new_zeros(mask_shape, dtype = torch.bool) if is_tensor(actions) else np.zeros(mask_shape, dtype = bool)
-
-            if self.expects_batch:
-                action_mask[:, :executed_len] = True
-            else:
-                action_mask[:executed_len] = True
-
-            info['chunk_trace'] = ChunkTrace(
-                next_observations = stack_trees(trace_obs, axis = time_axis),
-                actions = stack_trees(trace_actions, axis = time_axis),
-                action_mask = action_mask,
-                rewards = stack_trees(trace_rewards, axis = -1),
-                terminated = stack_trees(trace_terminated, axis = -1),
-                truncated = stack_trees(trace_truncated, axis = -1),
-                dones = stack_trees(trace_dones, axis = -1),
-                infos = tuple(trace_infos),
-                chunk_len = self.chunk_len,
-                executed_len = executed_len
-            )
+        if self.trace_steps:
+            info['chunk_trace'] = self._build_trace(actions, recorded, executed_len)
 
         return obs, reward, terminated, truncated, info

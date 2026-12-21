@@ -348,3 +348,12 @@ def test_memory_trace_empty_lambdas_and_reset_at_no_aliasing():
     reset_env_at(env, 0)
     assert torch.equal(obs1['trace'], snapshot)
 
+def test_memory_trace_keys_deterministic_and_non_empty():
+    with pytest.raises(AssertionError):
+        MemoryTraceWrapper(MockDictEnv(), keys = ())
+
+    env = MemoryTraceWrapper(MockDictEnv(), lambdas = 0.5, keys = ('goal', 'proprio'))
+    assert env.keys == ('goal', 'proprio')
+    obs, _ = env.reset()
+    assert 'goal_trace' in obs and 'proprio_trace' in obs
+

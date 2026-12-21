@@ -206,3 +206,31 @@ def test_version_matches_pyproject():
     match = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.MULTILINE)
     assert match is not None
     assert env_ssl_wrapper.__version__ == match.group(1)
+
+def test_take_slot_preserves_strings_and_non_batched_arrays():
+    from env_ssl_wrapper.standardize.seeding import _take_slot
+
+    info = dict(
+        task = 'reach',
+        raw_bytes = b'abc',
+        shared_goal = np.array([1., 2., 3.]),
+        per_env = np.array([10., 20.]),
+    )
+    slot0 = _take_slot(info, 0, num_envs = 2)
+    assert slot0['task'] == 'reach'
+    assert slot0['raw_bytes'] == b'abc'
+    assert np.array_equal(slot0['shared_goal'], np.array([1., 2., 3.]))
+    assert slot0['per_env'] == 10.
+
+def test_reset_env_at_negative_index():
+    class ListVecEnv:
+        num_envs = 2
+        is_vector = True
+
+        def __init__(self):
+            self.envs = [SeededObsEnv(), SeededObsEnv()]
+
+    vec = ListVecEnv()
+    out = reset_env_at(vec, -1, seed = 17)
+    assert out is not None
+    assert np.allclose(out[0], seeded_reset(17))

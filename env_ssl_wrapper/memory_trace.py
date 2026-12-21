@@ -63,7 +63,12 @@ class MemoryTraceWrapper(TransformObservationWrapper):
 
         self.trace_key = trace_key
         self.obs_key = obs_key
-        self.keys = set(cast_tuple(keys)) if exists(keys) else None
+
+        if exists(keys):
+            self.keys = tuple(dict.fromkeys(cast_tuple(keys)))
+            assert len(self.keys) > 0, 'keys must not be empty'
+        else:
+            self.keys = None
 
         self.traces = dict()
 
@@ -198,11 +203,11 @@ class MemoryTraceWrapper(TransformObservationWrapper):
 
         return out
 
-    def step_at(self, indices, actions):
+    def step_at(self, indices, actions, **kwargs):
         from .latent_action.helpers import _step_at_env
 
         idx = torch.as_tensor([int(i) for i in indices], dtype = torch.long)
-        obs, reward, terminated, truncated, info = normalize_step_out(_step_at_env(self.env, indices, actions))
+        obs, reward, terminated, truncated, info = normalize_step_out(_step_at_env(self.env, indices, actions, **kwargs))
         done = dones_of(terminated, truncated)
 
         maybe_transform_final_observation(

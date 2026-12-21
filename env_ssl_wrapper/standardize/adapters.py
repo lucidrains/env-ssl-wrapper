@@ -171,7 +171,12 @@ class WrapperAdapter(BaseEnvAdapter):
     @property
     def num_envs(self) -> int:
         val = get_attr(self.env, 'num_envs')
-        return int(val) if exists(val) else self.inner_adapter.num_envs
+        if exists(val):
+            try:
+                return max(int(val), 1)
+            except (TypeError, ValueError):
+                pass
+        return self.inner_adapter.num_envs
 
     @property
     def is_vectorized(self) -> bool:
@@ -405,6 +410,8 @@ ADAPTER_REGISTRY: list[type[BaseEnvAdapter]] = [
 
 def register_adapter(adapter_cls: type[BaseEnvAdapter], priority: int = 0):
     # insert before DefaultAdapter (priority 0 places immediately after WrapperAdapter)
+    if adapter_cls in ADAPTER_REGISTRY:
+        ADAPTER_REGISTRY.remove(adapter_cls)
     index = max(1, min(1 + priority, len(ADAPTER_REGISTRY) - 1))
     ADAPTER_REGISTRY.insert(index, adapter_cls)
 

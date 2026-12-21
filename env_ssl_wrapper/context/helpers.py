@@ -22,12 +22,13 @@ from ..standardize.helpers import (
 def parse_history_lags(value, name = 'history'):
     # int -> dense window of the last n entries; sequence -> only those lags
 
-    if isinstance(value, Integral):
+    if isinstance(value, Integral) and not isinstance(value, bool):
         num = int(value)
         assert num >= 1, f'{name} must be at least 1, got {num}'
 
         return None, num
 
+    assert not isinstance(value, bool), f'{name} must be a positive int or sequence of lags, got {value!r}'
     lags = tuple(int(lag) for lag in value)
 
     assert lags, f'{name} must not be empty'
@@ -253,13 +254,13 @@ class HistoryWrapper(TransformObservationWrapper):
         self.history, self.history_mask = live_history, live_mask
         return obs, reward, terminated, truncated, info
 
-    def _step_at_with_item(self, indices, actions, item_sub):
+    def _step_at_with_item(self, indices, actions, item_sub, **kwargs):
         from ..latent_action.helpers import _step_at_env
 
         idx = torch.as_tensor([int(i) for i in indices], dtype = torch.long)
         m = len(idx)
 
-        obs, reward, terminated, truncated, info = normalize_step_out(_step_at_env(self.env, indices, actions))
+        obs, reward, terminated, truncated, info = normalize_step_out(_step_at_env(self.env, indices, actions, **kwargs))
         done = dones_of(terminated, truncated)
         fresh = done_mask(done, m, device = 'cpu') & self.autoresets
 

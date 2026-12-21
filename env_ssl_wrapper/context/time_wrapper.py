@@ -4,6 +4,7 @@ import math
 from typing import Callable
 
 import torch
+from torch import is_tensor
 
 from ..standardize.helpers import (
     TransformObservationWrapper,
@@ -20,6 +21,11 @@ from .helpers import attach_obs, done_mask, obs_device
 
 def fourier_time(times, num_frequencies = 4, max_period = 10000.):
     # times (...,) -> (..., 2 * num_frequencies) — sin / cos of log-spaced frequencies
+
+    assert num_frequencies >= 1, f'num_frequencies must be at least 1, got {num_frequencies}'
+    assert max_period > 0., f'max_period must be positive, got {max_period}'
+
+    times = times if is_tensor(times) else torch.as_tensor(times)
     freqs = torch.exp(
         -math.log(max_period) * torch.arange(num_frequencies, device = times.device, dtype = torch.float32) / num_frequencies
     )
@@ -60,8 +66,11 @@ class TimeWrapper(TransformObservationWrapper):
         device = obs_device(obs)
         return attach_obs(obs, self.key, value.to(device) if exists(device) else value, self.obs_key)
 
+    def _format_times(self, times):
+        return self.transform_fn(times) if exists(self.transform_fn) else (times.reshape(-1, 1) if self.vectorized else times)
+
     def _slot_value(self, index: int):
-        slot_time = self.times[index : index + 1]
+        slot_time = self.times[index].reshape(1)
 
         if not exists(self.transform_fn):
             return slot_time
@@ -99,8 +108,7 @@ class TimeWrapper(TransformObservationWrapper):
             mask = done_mask(done, self.num_envs, device = times.device) & self.autoresets
             times = times.masked_fill(mask, 0)
 
-        value = self.transform_fn(times) if exists(self.transform_fn) else (times.reshape(-1, 1) if self.vectorized else times)
-        return self._attach_time(obs, value)
+        return self._attach_time(obs, self._format_times(times))
 
     def step(self, action):
         obs, reward, terminated, truncated, info = normalize_step_out(self.env.step(action))
@@ -120,14 +128,11 @@ class TimeWrapper(TransformObservationWrapper):
 
         return out, reward, terminated, truncated, info
 
-    def _format_times(self, times):
-        return self.transform_fn(times) if exists(self.transform_fn) else (times.reshape(-1, 1) if self.vectorized else times)
-
-    def step_at(self, indices, actions):
+    def step_at(self, indices, actions, **kwargs):
         from ..latent_action.helpers import _step_at_env
 
         idx = torch.as_tensor([int(i) for i in indices], dtype = torch.long)
-        obs, reward, terminated, truncated, info = normalize_step_out(_step_at_env(self.env, indices, actions))
+        obs, reward, terminated, truncated, info = normalize_step_out(_step_at_env(self.env, indices, actions, **kwargs))
         done = dones_of(terminated, truncated)
 
         self.times = self.times.clone()

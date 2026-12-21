@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import torch
+from torch import is_tensor
 import torch.nn.functional as F
 import numpy as np
 
@@ -39,10 +40,13 @@ def render_frame(env, image_size = (64, 64), camera = None):
 
     assert exists(img), 'environment render() returned None'
 
-    if isinstance(img, torch.Tensor):
+    if is_tensor(img):
         img = img.detach().cpu().contiguous()
     else:
         img = torch.from_numpy(np.ascontiguousarray(img))
+
+    if img.ndim == 2:
+        return rearrange(img, 'h w -> 1 1 h w'), False
 
     if img.ndim == 4:
         return rearrange(img, 'b h w c -> b c h w'), True
@@ -65,6 +69,8 @@ def process_image(
     img = F.interpolate(img, size = cast_tuple(image_size, 2), mode = mode)
 
     if not normalize:
+        if dtype == torch.uint8:
+            img = img.clamp(0., 255.).round()
         img = img.to(dtype)
 
     return img
@@ -122,6 +128,25 @@ class ImageObservationWrapper(TransformObservationWrapper):
         obs, info = normalize_reset_out(self.env.reset(**kwargs))
         return self.observation(obs), info
 
+    def _augment_final_obs(self, info, img):
+        if not isinstance(info, dict):
+            return
+
+        seen = {}
+        for key in FINAL_OBSERVATION_KEYS:
+            if key not in info or not exists(info[key]):
+                continue
+
+            val = info[key]
+            if isinstance(val, dict) and self.image_key in val:
+                continue
+
+            obj_id = id(val)
+            if obj_id not in seen:
+                seen[obj_id] = self.observation(val, img = img)
+
+            info[key] = seen[obj_id]
+
     def reset_at(self, index: int, seed = None, **kwargs):
         from .seeding import reset_env_at
 
@@ -136,12 +161,7 @@ class ImageObservationWrapper(TransformObservationWrapper):
             img = img[index]
 
         obs = self.observation(obs, img = img)
-
-        if isinstance(info, dict):
-            for key in FINAL_OBSERVATION_KEYS:
-                if key in info and not (isinstance(info[key], dict) and self.image_key in info[key]):
-                    info[key] = self.observation(info[key], img = img)
-
+        self._augment_final_obs(info, img)
         return obs, info
 
     def step(self, action):
@@ -152,9 +172,5 @@ class ImageObservationWrapper(TransformObservationWrapper):
         # terminal obs are augmented in place, preserving whatever the sim
         # or the padding wrapper froze as the true terminal observation
 
-        if isinstance(info, dict):
-            for key in FINAL_OBSERVATION_KEYS:
-                if key in info and not (isinstance(info[key], dict) and self.image_key in info[key]):
-                    info[key] = self.observation(info[key], img = img)
-
+        self._augment_final_obs(info, img)
         return out, reward, terminated, truncated, info

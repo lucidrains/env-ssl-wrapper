@@ -917,3 +917,44 @@ def test_context_wrappers_do_not_mutate_previous_observations_in_place():
     assert torch.equal(obs2['has_past_actions'], prev_act_mask)
     assert torch.equal(obs2['past_state'], prev_state)
     assert torch.equal(obs2['has_past_states'], prev_state_mask)
+
+def test_time_wrapper_reset_at_negative_index_and_fourier_validation():
+    from env_ssl_wrapper import reset_env_at
+
+    class SlotVecEnv:
+        num_envs = 2
+        is_vector = True
+
+        def reset(self, **kwargs):
+            return torch.zeros(2, 2), {}
+
+        def reset_at(self, index, seed = None, **kwargs):
+            return torch.ones(2), {}
+
+        def step(self, action):
+            return torch.zeros(2, 2), torch.ones(2), torch.zeros(2, dtype = torch.bool), torch.zeros(2, dtype = torch.bool), {}
+
+    env = TimeWrapper(SlotVecEnv(), transform = fourier_time)
+    env.reset()
+    env.step(None)
+
+    slot_obs, _ = reset_env_at(env, -1)
+    assert slot_obs['time'].shape == (8,)
+    assert env.times.tolist() == [1, 0]
+
+    # fourier_time accepts non-tensor inputs and validates parameters
+    feats = fourier_time([0, 1], num_frequencies = 2)
+    assert feats.shape == (2, 4)
+
+    with pytest.raises(AssertionError):
+        fourier_time(torch.tensor([0]), num_frequencies = 0)
+
+    with pytest.raises(AssertionError):
+        fourier_time(torch.tensor([0]), max_period = 0.)
+
+def test_history_lags_rejects_bool():
+    with pytest.raises(AssertionError):
+        PastActionsWrapper(MockEnv(), num_past_actions = True)
+
+    with pytest.raises(AssertionError):
+        PastStatesWrapper(MockEnv(), num_past_states = False)

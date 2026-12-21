@@ -10,25 +10,16 @@ from torch.utils._pytree import tree_map
 
 from .helpers import (
     EnvWrapper,
+    accepts_kwarg,
     env_num_envs,
     exists,
     first_existing,
     get_attr,
+    is_array,
     normalize_reset_out,
 )
 
 # helpers
-
-def _accepts_kwarg(fn, name: str) -> bool:
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-
-    return name in params or any(
-        param.kind == inspect.Parameter.VAR_KEYWORD
-        for param in params.values()
-    )
 
 def _accepts_explicit_kwarg(fn, name: str) -> bool:
     # only an explicit parameter counts - **kwargs may swallow the seed
@@ -57,8 +48,11 @@ def _reset_accepts_seed(env) -> bool:
     return _accepts_explicit_kwarg(get_attr(raw, 'reset'), 'seed')
 
 def _take_slot(tree, index: int, num_envs: int):
-    # index a batched obs / info tree down to one slot; scalars and
-    # already-single values pass through
+    # index a batched obs / info tree down to one slot; scalars, strings,
+    # and already-single values pass through
+
+    if isinstance(tree, (str, bytes)):
+        return tree
 
     if isinstance(tree, dict):
         return {key: _take_slot(value, index, num_envs) for key, value in tree.items()}
@@ -70,13 +64,16 @@ def _take_slot(tree, index: int, num_envs: int):
         values = [_take_slot(value, index, num_envs) for value in tree]
         return tuple(values) if isinstance(tree, tuple) else values
 
+    if is_array(tree):
+        return tree[index] if tree.ndim > 0 and tree.shape[0] == num_envs else tree
+
     try:
         return tree[index]
     except (IndexError, KeyError, TypeError):
         return tree
 
 def _reset_subenv(env, seed, kwargs):
-    if exists(seed) and _accepts_kwarg(get_attr(env, 'reset'), 'seed'):
+    if exists(seed) and accepts_kwarg(get_attr(env, 'reset'), 'seed'):
         return normalize_reset_out(env.reset(seed = int(seed), **kwargs))
 
     return normalize_reset_out(env.reset(**kwargs))
@@ -111,7 +108,7 @@ def _reset_with_mask(env, index: int, seed, kwargs):
     return _take_slot(obs, index, num_envs), _take_slot(info, index, num_envs)
 
 def _call_reset_at(fn, index: int, seed, kwargs):
-    if exists(seed) and _accepts_kwarg(fn, 'seed'):
+    if exists(seed) and accepts_kwarg(fn, 'seed'):
         return fn(index, seed = int(seed), **kwargs)
 
     return fn(index, **kwargs)
@@ -198,7 +195,7 @@ def reset_env_at(env, index: int, seed: int | None = None, **kwargs):
 
     envs = get_attr(env, 'envs')
 
-    if isinstance(envs, (list, tuple)) and 0 <= index < len(envs):
+    if isinstance(envs, (list, tuple)) and -len(envs) <= index < len(envs):
         obs, info = _reset_subenv(envs[index], seed, kwargs)
         masks = get_attr(env, '_autoreset_envs')
 

@@ -766,3 +766,95 @@ def test_running_mean_std_load_state_dict_isolates_tensors():
     assert torch.allclose(b.mean, src.mean)
     assert torch.allclose(b.var, src.var)
     assert torch.allclose(state['mean'], src.mean)
+
+def test_running_mean_std_multidim_and_scalar_packed_moments_roundtrip():
+    from env_ssl_wrapper.normalize import combine_moments
+
+    for shape in ((), (3, 4)):
+        torch.manual_seed(0)
+        x1 = torch.randn(20, *shape)
+        x2 = torch.randn(15, *shape)
+
+        r1 = RunningMeanStd(shape = shape, prior_count = 1.).update(x1)
+        r2 = RunningMeanStd(shape = shape, prior_count = 1.).update(x2)
+        ref = RunningMeanStd(shape = shape, prior_count = 1.).update(torch.cat((x1, x2)))
+
+        # mirror all_reduce flat packing + reshaping back to self.shape
+        numel = r1.mean.numel()
+        rows = []
+        for r in (r1, r2):
+            n_real, mean, m2 = r.real_moments()
+            rows.append(torch.cat((
+                torch.tensor([n_real], dtype = torch.float64),
+                mean.to(torch.float64).reshape(-1),
+                m2.to(torch.float64).reshape(-1),
+            )))
+
+        moments = [(row[0].item(), row[1:1 + numel].reshape(shape), row[1 + numel:].reshape(shape)) for row in rows]
+        combined = combine_moments(moments, shape = shape, prior_count = 1.)
+
+        assert combined.mean.shape == shape
+        assert combined.var.shape == shape
+        assert combined.count == pytest.approx(ref.count)
+        assert torch.allclose(combined.mean, ref.mean, atol = 1e-12)
+        assert torch.allclose(combined.var, ref.var, atol = 1e-12)
+
+def test_running_mean_std_shape_validation_on_update_and_load():
+    rms = RunningMeanStd(shape = (2,))
+
+    with pytest.raises(AssertionError):
+        rms.update(torch.zeros(4, 3))
+
+    with pytest.raises(AssertionError):
+        rms.load_state_dict(dict(count = 5., mean = torch.zeros(3), var = torch.ones(3)))
+
+def test_state_norm_raw_non_autoreset_terminal_and_step_at():
+    from env_ssl_wrapper import reset_env_at
+
+    class RawNonAutoresetVecEnv:
+        num_envs = 2
+        is_vector = True
+        autoresets = False
+
+        def __init__(self):
+            self.t = np.zeros(2, dtype = int)
+
+        def reset(self, **kwargs):
+            self.t = np.zeros(2, dtype = int)
+            return torch.zeros(2, 2), {}
+
+        def reset_at(self, index, seed = None, **kwargs):
+            self.t[index] = 0
+            return torch.zeros(2), {}
+
+        def step(self, action):
+            self.t += 1
+            done = torch.tensor(self.t >= np.array([1, 3]))
+            return torch.full((2, 2), float(self.t.max())), torch.ones(2), done, torch.zeros(2, dtype = torch.bool), {}
+
+        def step_at(self, indices, actions):
+            idx = np.asarray(indices, dtype = int)
+            self.t[idx] += 1
+            done = torch.tensor(self.t[idx] >= np.array([1, 3])[idx])
+            return torch.full((len(idx), 2), 5.), torch.ones(len(idx)), done, torch.zeros(len(idx), dtype = torch.bool), {}
+
+    env = StateNormalizationWrapper(RawNonAutoresetVecEnv(), prior_count = 0.)
+    env.reset()
+    assert env.count() == pytest.approx(2.)
+
+    # step 1: slot 0 terminates without final_observation -> terminal obs still folded once
+    env.step(None)
+    assert env.count() == pytest.approx(4.)
+
+    # step 2: slot 0 stays latched done -> skipped; only live slot 1 folded
+    env.step(None)
+    assert env.count() == pytest.approx(5.)
+
+    # negative index reset_at clears slot -1 (slot 1)
+    assert reset_env_at(env, -1) is not None
+    assert env._prev_done[-1] == False
+
+    # per-slot step_at works on StateNormalizationWrapper
+    obs_sub, *_ = env.step_at([1], None)
+    assert obs_sub.shape == (1, 2)
+    assert env.count() == pytest.approx(7.)

@@ -28,11 +28,16 @@ from .helpers import (
 def to_torch_leaf(t, device, cast_obs_to_float = True):
     if not is_tensor(t):
         if isinstance(t, np.ndarray):
+            if t.dtype.kind not in 'biufc':
+                return t
             t = from_numpy(t.copy())
         elif is_scalar(t):
             t = tensor(t)
         elif is_foreign_array(t):
-            t = from_numpy(np.asarray(t).copy())
+            arr = np.asarray(t)
+            if arr.dtype.kind not in 'biufc':
+                return t
+            t = from_numpy(arr.copy())
         else:
             return t
 
@@ -52,7 +57,8 @@ def numpy_to_torch(x, device, cast_obs_to_float = True):
 
 def to_numpy_leaf(t):
     if is_tensor(t):
-        t = t.detach().cpu().numpy()
+        t = t.detach().cpu()
+        t = t.float().numpy() if t.dtype == torch.bfloat16 else t.numpy()
     elif is_scalar(t):
         t = np.asarray(t)
     else:
@@ -209,8 +215,8 @@ class TensorWrapper(EnvWrapper):
         out = self.env.step(action, **kwargs) if kwargs else self.env.step(action)
         return self._convert_step_out(*out)
 
-    def step_at(self, indices, actions):
+    def step_at(self, indices, actions, **kwargs):
         from ..latent_action.helpers import _step_at_env
 
         actions = self._convert_action_in(actions)
-        return self._convert_step_out(*_step_at_env(self.env, indices, actions))
+        return self._convert_step_out(*_step_at_env(self.env, indices, actions, **kwargs))

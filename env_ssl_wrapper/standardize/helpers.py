@@ -58,26 +58,41 @@ def first_existing(obj, *names):
 
     return None
 
+def accepts_kwarg(fn, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+    return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+def accepts_varkw(fn) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+
 def is_scalar(v):
     return isinstance(v, (int, float, bool, np.number, np.bool_))
 
 def get_batch_size(tree) -> int | None:
     leaves, _ = tree_flatten(tree)
 
-    if not leaves:
-        return None
+    for leaf in leaves:
+        if not exists(leaf) or isinstance(leaf, (str, bytes)):
+            continue
 
-    first = leaves[0]
+        ndim = get_attr(leaf, 'ndim')
 
-    if isinstance(first, (str, bytes)):
-        return None
+        if exists(ndim):
+            return len(leaf) if ndim > 0 else None
 
-    ndim = get_attr(first, 'ndim')
+        if exists(get_attr(leaf, '__len__')):
+            return len(leaf)
 
-    if exists(ndim):
-        return len(first) if ndim > 0 else None
-
-    return len(first) if exists(get_attr(first, '__len__')) else None
+    return None
 
 def is_array(v):
     return is_tensor(v) or isinstance(v, np.ndarray)
@@ -91,7 +106,11 @@ def is_array_like(v):
     return is_array(v) or is_foreign_array(v)
 
 def to_numpy(t):
-    return t.detach().cpu().numpy() if is_tensor(t) else np.asarray(t)
+    if is_tensor(t):
+        t = t.detach().cpu()
+        return t.float().numpy() if t.dtype == torch.bfloat16 else t.numpy()
+
+    return np.asarray(t)
 
 def any_true(x):
     leaves, _ = tree_flatten(x)
@@ -109,8 +128,35 @@ def copy_leaf(x):
 def copy_tree(x):
     return tree_map(copy_leaf, x)
 
+def _or_done_leaf(a, b):
+    if is_tensor(a) or is_tensor(b):
+        if is_tensor(a) and is_tensor(b) and not a.is_floating_point() and not b.is_floating_point():
+            return a | b
+        dev = a.device if is_tensor(a) else b.device
+        ta = a.bool() if is_tensor(a) else torch.as_tensor(a, device = dev, dtype = torch.bool)
+        tb = b.bool() if is_tensor(b) else torch.as_tensor(b, device = dev, dtype = torch.bool)
+        return ta | tb
+
+    if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+        if isinstance(a, np.ndarray) and isinstance(b, np.ndarray) and a.dtype.kind in 'biu' and b.dtype.kind in 'biu':
+            return a | b
+        return np.asarray(a, dtype = bool) | np.asarray(b, dtype = bool)
+
+    if is_scalar(a) and is_scalar(b):
+        if isinstance(a, bool) and isinstance(b, bool):
+            return a | b
+        return bool(a) or bool(b)
+
+    return a | b
+
 def dones_of(terminated, truncated):
-    return tree_map(lambda a, b: a | b, terminated, truncated)
+    return tree_map(_or_done_leaf, terminated, truncated)
+
+def collapse_done_mask(done) -> np.ndarray:
+    mask = to_numpy(done).astype(bool)
+    if mask.ndim > 1:
+        mask = mask.any(axis = tuple(range(1, mask.ndim)))
+    return mask
 
 # sim step / reset normalization
 
@@ -246,7 +292,7 @@ def stack_trees(trees, axis = 0):
     stacked = [stack_leaves(col, axis = axis) for col in zip(*leaves)]
     return tree_unflatten(stacked, tree_structure(first))
 
-def unpack_vector_observations(arr):
+def unpack_vector_observations(arr, obs = None):
     # unpacks a 1D sequence / numpy object array of unbatched single-env observations
     # (or None for un-terminated slots) into the canonical batched pytree format matching obs
 
@@ -255,6 +301,17 @@ def unpack_vector_observations(arr):
 
     if isinstance(arr, np.ndarray) and arr.dtype != object:
         return arr
+
+    # already a batched tuple / list observation matching `obs` — do not stack its elements as slots
+
+    if isinstance(arr, (list, tuple)):
+        if exists(obs) and isinstance(obs, (list, tuple)) and len(arr) == len(obs) and all(map(exists, arr)):
+            return arr
+
+        if isinstance(arr, tuple) and len(arr) > 0 and all(map(exists, arr)):
+            shapes = {getattr(x, 'shape', None) for x in arr if is_array_like(x)}
+            if len(shapes) > 1:
+                return arr
 
     sample = next((x for x in arr if exists(x)), None)
     if not exists(sample):
@@ -268,6 +325,12 @@ def unpack_vector_observations(arr):
 def get_adapter(env):
     from .adapters import get_adapter as _get_adapter
     return _get_adapter(env)
+
+def env_action_space(env):
+    return default(first_existing(env, 'single_action_space', 'action_space'), get_adapter(env).action_space)
+
+def env_observation_space(env):
+    return default(first_existing(env, 'single_observation_space', 'observation_space'), get_adapter(env).observation_space)
 
 def env_num_envs(env) -> int:
     return get_adapter(env).num_envs
@@ -306,7 +369,7 @@ FINAL_OBSERVATION_MASK_KEYS = ('_final_observation', '_final_obs')
 FINAL_OBS_ALIASES = (('final_obs', 'final_observation'), ('_final_obs', '_final_observation'))
 
 def has_final_observation(info):
-    return isinstance(info, dict) and any(key in info for key in FINAL_OBSERVATION_KEYS)
+    return isinstance(info, dict) and any(key in info and exists(info[key]) for key in FINAL_OBSERVATION_KEYS)
 
 def maybe_get_final_observation(info):
     return first_existing(info, *FINAL_OBSERVATION_KEYS) if isinstance(info, dict) else None
@@ -326,9 +389,19 @@ def maybe_transform_final_observation(info, fn):
     if not has_final_observation(info):
         return info
 
+    # gymnasium 1.x aliases 'final_obs' and 'final_observation' to the same object — transform once
+
+    seen = {}
     for key in FINAL_OBSERVATION_KEYS:
-        if key in info:
-            info[key] = fn(info[key])
+        if key not in info or not exists(info[key]):
+            continue
+
+        val = info[key]
+        obj_id = id(val)
+        if obj_id not in seen:
+            seen[obj_id] = fn(val)
+
+        info[key] = seen[obj_id]
 
     return info
 
@@ -341,8 +414,8 @@ def mark_terminal_obs(info, obs, dones, is_vector):
 
     if is_vector:
         for key in FINAL_OBSERVATION_KEYS:
-            if key in info:
-                info[key] = unpack_vector_observations(info[key])
+            if key in info and exists(info[key]):
+                info[key] = unpack_vector_observations(info[key], obs = obs)
 
     # gymnasium 1.x names these 'final_obs' / '_final_obs' — alias to the standard names when provided
 
@@ -399,6 +472,22 @@ def _as_bool_leaf(val):
         arr = np.asarray(val)
     except Exception:
         return None
+
+    if arr.dtype == object and arr.ndim == 1 and arr.size > 0:
+        present = [x for x in arr if exists(x)]
+        if not present:
+            return None
+
+        out = np.zeros(arr.size, dtype = bool)
+        for i, elem in enumerate(arr):
+            if not exists(elem):
+                continue
+            leaf = _as_bool_leaf(elem)
+            if not exists(leaf) or (leaf.numel() if is_tensor(leaf) else leaf.size) != 1:
+                return None
+            out[i] = bool(to_numpy(leaf).item())
+
+        return out
 
     if arr.dtype.kind not in 'biuf':
         return None
@@ -667,17 +756,20 @@ def _takes_no_required_args(fn) -> bool:
 
 def find_success_probe(env):
     seen = set()
-    targets = [env, get_attr(env, 'unwrapped')]
+    queue = [env]
 
-    for target in targets:
-        if not exists(target) or id(target) in seen:
+    while queue:
+        cur = queue.pop(0)
+        if not exists(cur) or id(cur) in seen:
             continue
-        seen.add(id(target))
+        seen.add(id(cur))
 
         for method_name in SUCCESS_ENV_METHODS:
-            fn = get_attr(target, method_name)
+            fn = get_attr(cur, method_name)
             if callable(fn) and _takes_no_required_args(fn):
                 return fn
+
+        queue.extend((get_attr(cur, 'env'), get_attr(cur, 'unwrapped')))
 
     return None
 

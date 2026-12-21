@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 from einops import rearrange
 from torch import Tensor, arange, as_tensor, cat, is_tensor, zeros
+from torch.distributions import Bernoulli, Categorical
 from torch.nn import Module
 from torch.utils._pytree import tree_flatten, tree_map
 
@@ -329,7 +330,7 @@ class ActionBankInterceptor(ActionInterceptor):
         return out
 
     def translate(self, action: Tensor) -> Translation:
-        idx = action.long().reshape(-1)
+        idx = action.to(device = self.table.device, dtype = torch.long).reshape(-1)
         return Translation(
             actions = self.table[idx],
             lengths = self.horizons[idx],
@@ -356,6 +357,10 @@ def _unwrap_distribution(val, *, eval_mode: bool = True):
         return val
     if not eval_mode:
         return val.sample()
+    if isinstance(val, Bernoulli):
+        return (val.probs > 0.5).long()
+    if isinstance(val, Categorical):
+        return val.probs.argmax(dim = -1)
     probs = get_attr(val, 'probs')
     if exists(probs):
         return probs.argmax(dim = -1) if (probs.ndim >= 2 and probs.shape[-1] > 1) else (probs > 0.5).long()
@@ -554,6 +559,7 @@ class PolicyInterceptor(ActionInterceptor):
         # inspect callable signatures once to avoid per-step reflection overhead
 
         self._sig_info = _inspect_signature(self._policy_callable)
+        self._step_fn_sig = _inspect_signature(step_fn) if callable(step_fn) else None
         self._input_fn_sig = _inspect_signature(input_fn) if callable(input_fn) else None
         self._term_sig = _inspect_signature(terminate_fn) if callable(terminate_fn) else None
         self._abort_sig = _inspect_signature(abort_fn) if callable(abort_fn) else None
@@ -781,7 +787,25 @@ class PolicyInterceptor(ActionInterceptor):
             return self._policy_callable(*out)
         return self._policy_callable(out)
 
-    def _invoke_policy(
+    def _invoke_step_fn(self, ctx: dict[str, Any], obs_in, z, *, step: int, env_ids: Tensor, device: torch.device):
+        needed = int(env_ids.max().item()) + 1
+        if callable(self.init_state_fn) and (not exists(self._custom_state) or needed > self._custom_state_slots):
+            self._custom_state = self.init_state_fn(needed, device)
+            self._custom_state_slots = needed
+
+        step_kwargs = dict(step = step, env_ids = env_ids)
+        if 'ctx' in self._step_fn_sig['names'] or self._step_fn_sig['has_varkw']:
+            step_kwargs['ctx'] = ctx
+
+        out = self.step_fn(self._policy_callable, obs_in, z, self._custom_state, **step_kwargs)
+        if isinstance(out, StepTranslation):
+            return out
+        if isinstance(out, tuple) and len(out) == 2 and not isinstance(out[1], (bool, np.bool_)):
+            act, self._custom_state = out
+            return act
+        return out
+
+    def _invoke_auto_bound(
         self,
         ctx: dict[str, Any],
         obs_in,
@@ -791,49 +815,8 @@ class PolicyInterceptor(ActionInterceptor):
         step: int,
         eval_mode: bool,
         env_ids: Tensor,
-        device: torch.device,
         ext_kwargs: dict[str, Any] | None = None,
     ):
-        if callable(self.step_fn):
-            needed = int(env_ids.max().item()) + 1
-            if callable(self.init_state_fn) and (not exists(self._custom_state) or needed > self._custom_state_slots):
-                self._custom_state = self.init_state_fn(needed, device)
-                self._custom_state_slots = needed
-
-            step_fn_sig = _inspect_signature(self.step_fn)
-            sf_kw = dict(step = step, env_ids = env_ids)
-            if 'ctx' in step_fn_sig['names'] or step_fn_sig['has_varkw']:
-                sf_kw['ctx'] = ctx
-            out = self.step_fn(self._policy_callable, obs_in, z, self._custom_state, **sf_kw)
-            if isinstance(out, StepTranslation):
-                return out
-            if isinstance(out, tuple) and len(out) == 2 and not isinstance(out[1], (bool, np.bool_)):
-                act, self._custom_state = out
-                return act
-            return out
-
-        if callable(self.input_fn):
-            n_pos = len(self._input_fn_sig['pos_names']) if exists(self._input_fn_sig) else 1
-            if n_pos >= 3:
-                built = self.input_fn(obs_in, z, ctx)
-            elif n_pos == 2:
-                built = self.input_fn(obs_in, z)
-            else:
-                built = self.input_fn(ctx)
-            return self._call_with_inputs(built)
-
-        if exists(self.inputs):
-            if isinstance(self.inputs, dict):
-                resolved = {k: _resolve_source(src, ctx) for k, src in self.inputs.items()}
-                return self._call_with_inputs(resolved)
-            resolved_seq = [_resolve_source(src, ctx) for src in self.inputs]
-            if self.concat_obs_latent:
-                return self._policy_callable(_concat_inputs(*resolved_seq))
-            return self._policy_callable(*resolved_seq)
-
-        if self.concat_obs_latent:
-            return self._policy_callable(_concat_inputs(obs_in, past_act, z))
-
         info = self._sig_info
         names, pos_names, has_varargs, has_varkw = info['names'], info['pos_names'], info['has_varargs'], info['has_varkw']
         req_names, all_params, pos_only = info['required_names'], info['all_param_names'], info['pos_only_names']
@@ -851,8 +834,7 @@ class PolicyInterceptor(ActionInterceptor):
                 if ext_kwargs:
                     extra_sources.update(ext_kwargs)
                 for k, v in extra_sources.items():
-                    if k not in bound:
-                        bound[k] = v
+                    bound.setdefault(k, v)
                 if exists(past_act) and 'past_action' not in bound:
                     bound['past_action'] = ctx.get('past_action', past_act)
                 bound.setdefault('step', step)
@@ -884,6 +866,48 @@ class PolicyInterceptor(ActionInterceptor):
 
         # single-input network (e.g. nn.Sequential / MLP) -> concatenate obs, optional past_action, latent
         return self._policy_callable(_concat_inputs(obs_in, past_act, z))
+
+    def _invoke_policy(
+        self,
+        ctx: dict[str, Any],
+        obs_in,
+        z,
+        past_act,
+        *,
+        step: int,
+        eval_mode: bool,
+        env_ids: Tensor,
+        device: torch.device,
+        ext_kwargs: dict[str, Any] | None = None,
+    ):
+        if callable(self.step_fn):
+            return self._invoke_step_fn(ctx, obs_in, z, step = step, env_ids = env_ids, device = device)
+
+        if callable(self.input_fn):
+            n_pos = len(self._input_fn_sig['pos_names']) if exists(self._input_fn_sig) else 1
+            if n_pos >= 3:
+                built = self.input_fn(obs_in, z, ctx)
+            elif n_pos == 2:
+                built = self.input_fn(obs_in, z)
+            else:
+                built = self.input_fn(ctx)
+            return self._call_with_inputs(built)
+
+        if exists(self.inputs):
+            if isinstance(self.inputs, dict):
+                return self._call_with_inputs({k: _resolve_source(src, ctx) for k, src in self.inputs.items()})
+            resolved_seq = [_resolve_source(src, ctx) for src in self.inputs]
+            if self.concat_obs_latent:
+                return self._policy_callable(_concat_inputs(*resolved_seq))
+            return self._policy_callable(*resolved_seq)
+
+        if self.concat_obs_latent:
+            return self._policy_callable(_concat_inputs(obs_in, past_act, z))
+
+        return self._invoke_auto_bound(
+            ctx, obs_in, z, past_act,
+            step = step, eval_mode = eval_mode, env_ids = env_ids, ext_kwargs = ext_kwargs,
+        )
 
     def should_abort(
         self,

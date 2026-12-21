@@ -17,6 +17,7 @@ from .standardize.helpers import (
     cast_tuple,
     default,
     dones_of,
+    env_num_envs,
     exists,
     get_batch_size,
     is_array_like,
@@ -140,7 +141,14 @@ class RunningMeanStd:
     # updates
 
     def update(self, x):
-        x = self.as_tensor(x).reshape(-1, *self.shape)
+        x = self.as_tensor(x)
+
+        if len(self.shape) > 0:
+            assert x.ndim >= len(self.shape) and tuple(x.shape[-len(self.shape):]) == self.shape, (
+                f'expected trailing shape {self.shape}, got {tuple(x.shape)}'
+            )
+
+        x = x.reshape(-1, *self.shape)
 
         if x.shape[0] == 0:
             return self
@@ -213,9 +221,16 @@ class RunningMeanStd:
         if 'shape' in state:
             assert tuple(state['shape']) == self.shape, f'expected statistics of shape {self.shape}, got {state["shape"]}'
 
+        mean = self.as_tensor(state['mean']).clone()
+        var = self.as_tensor(state['var']).clone()
+
+        assert tuple(mean.shape) == self.shape and tuple(var.shape) == self.shape, (
+            f'expected mean/var of shape {self.shape}, got {tuple(mean.shape)} and {tuple(var.shape)}'
+        )
+
         self.count = float(state['count'])
-        self.mean = self.as_tensor(state['mean']).clone()
-        self.var = self.as_tensor(state['var']).clone()
+        self.mean = mean
+        self.var = var
         return self
 
     def copy(self):
@@ -259,14 +274,22 @@ class RunningMeanStd:
             return self
 
         world, numel = dist.get_world_size(group), self.mean.numel()
+        comm_device = dist_device()
 
         n_real, mean, m2 = self.real_moments()
-        packed = torch.cat((mean.new_tensor([n_real]), mean.reshape(-1), m2.reshape(-1))).to(device = dist_device()).to(dtype = torch.float64)
+        packed = torch.cat((
+            torch.tensor([n_real], dtype = torch.float64, device = comm_device),
+            mean.to(device = comm_device, dtype = torch.float64).reshape(-1),
+            m2.to(device = comm_device, dtype = torch.float64).reshape(-1),
+        ))
 
         gathered = [torch.empty_like(packed) for _ in range(world)]
         dist.all_gather(gathered, packed, group = group)
 
-        moments = [(row[0].item(), row[1:1 + numel], row[1 + numel:]) for row in gathered]
+        moments = [
+            (row[0].item(), row[1:1 + numel].reshape(self.shape), row[1 + numel:].reshape(self.shape))
+            for row in gathered
+        ]
         combined = combine_moments(moments, shape = self.shape, prior_count = self.prior_count, eps = self.eps, clip = self.clip, dtype = self.dtype, device = self.device)
 
         self.count, self.mean, self.var = combined.count, combined.mean, combined.var
@@ -460,12 +483,14 @@ class StateNormalizationWrapper(TransformObservationWrapper):
         return fn(self.obs_key, obs) if self._is_target(self.obs_key, obs) else obs
 
     def _transform(self, obs, is_batched = None):
-        # -> normalized obs, and the raw leaves it was made from
+        # -> normalized obs, and the raw leaves it was made from (validate before mutating stats)
+
+        raw = self._leaves(obs)
 
         def normalize_leaf(key, value):
             return self.ensure_stats(key, self._sample_shape(value, is_batched = is_batched)).normalize(value)
 
-        return self._map_leaves(obs, normalize_leaf), self._leaves(obs)
+        return self._map_leaves(obs, normalize_leaf), raw
 
     def transform_obs(self, obs, done = None):
         return self._transform(obs)[0]
@@ -545,13 +570,13 @@ class StateNormalizationWrapper(TransformObservationWrapper):
         self._fold(raw, is_batched = False)
         maybe_transform_final_observation(info, lambda final_obs: self._transform(final_obs, is_batched = False)[0])
 
-        if exists(self._prev_done) and index < len(self._prev_done):
+        if exists(self._prev_done) and -len(self._prev_done) <= index < len(self._prev_done):
             self._prev_done[index] = False
 
         return obs, info
 
-    def step(self, action):
-        obs, reward, terminated, truncated, info = normalize_step_out(self.env.step(action))
+    def _step_and_fold(self, step_out, idx = None):
+        obs, reward, terminated, truncated, info = normalize_step_out(step_out)
         done = dones_of(terminated, truncated)
 
         # terminal states are folded from info['final_observation'], before it is normalized
@@ -566,17 +591,38 @@ class StateNormalizationWrapper(TransformObservationWrapper):
 
         if batch > 0:
             done_mask = to_bool_array(done, batch)
-            prev_done = self._prev_done if exists(self._prev_done) and len(self._prev_done) == batch else np.zeros(batch, dtype = bool)
 
-            newly_done = done_mask if self.autoresets else (done_mask & ~prev_done)
-            self._prev_done = done_mask
+            if exists(idx):
+                n_total = env_num_envs(self.env)
+                if not exists(self._prev_done) or len(self._prev_done) != n_total:
+                    self._prev_done = np.zeros(n_total, dtype = bool)
 
-            # states of slots that do not end on this step, then the terminal states of the ones that do
+                prev_done = self._prev_done[idx]
+                newly_done = done_mask if self.autoresets else (done_mask & ~prev_done)
+                self._prev_done[idx] = done_mask
+            else:
+                prev_done = self._prev_done if exists(self._prev_done) and len(self._prev_done) == batch else np.zeros(batch, dtype = bool)
+                newly_done = done_mask if self.autoresets else (done_mask & ~prev_done)
+                self._prev_done = done_mask
 
-            self._fold(raw, mask = ~done_mask)
+            # states of slots that do not end on this step, then the terminal states of the ones that do;
+            # raw non-autoreset envs without final_observation report their terminal state directly in obs
+
+            raw_mask = (~done_mask | newly_done) if (not final_raw and not self.autoresets) else ~done_mask
+            self._fold(raw, mask = raw_mask)
             self._fold(final_raw, mask = self._final_obs_mask(info, batch, newly_done))
 
         return obs, reward, terminated, truncated, info
+
+    def step(self, action, **kwargs):
+        out = self.env.step(action, **kwargs) if kwargs else self.env.step(action)
+        return self._step_and_fold(out)
+
+    def step_at(self, indices, actions, **kwargs):
+        from .latent_action.helpers import _step_at_env
+
+        idx = np.asarray(indices, dtype = int)
+        return self._step_and_fold(_step_at_env(self.env, indices, actions, **kwargs), idx = idx)
 
     # committing - the deferred update boundary
 

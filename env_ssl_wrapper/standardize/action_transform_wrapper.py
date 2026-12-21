@@ -6,7 +6,7 @@ from torch import is_tensor
 from torch.utils._pytree import tree_map
 from functools import partial
 
-from .helpers import EnvWrapper, copy_leaf, default, exists, first_existing, get_adapter, get_attr
+from .helpers import EnvWrapper, copy_leaf, default, env_action_space, exists, get_attr
 
 # helpers
 
@@ -39,14 +39,21 @@ def rescale(
 ):
     from_min, from_max = from_range
     to_min, to_max = to_range
-    out = (t - from_min) / (from_max - from_min) * (to_max - to_min) + to_min
+    span = from_max - from_min
+
+    if is_tensor(span):
+        assert bool((span != 0).all()), 'from_range must be non-degenerate'
+    else:
+        assert bool(np.all(np.asarray(span) != 0)), 'from_range must be non-degenerate'
+
+    out = (t - from_min) / span * (to_max - to_min) + to_min
     return out.astype(t.dtype, copy = False) if isinstance(t, np.ndarray) else out
 
 def action_bounds(env):
     # canonical per-env bounds — gymnasium spaces, or dm_control action_spec.
     # discrete spaces have nothing to rescale
 
-    space = default(first_existing(env, 'single_action_space', 'action_space'), get_adapter(env).action_space)
+    space = env_action_space(env)
 
     if not exists(space) or exists(get_attr(space, 'n')) or not exists(get_attr(space, 'low')):
         return None
@@ -74,6 +81,10 @@ class ActionTransformWrapper(EnvWrapper):
         self.overshoot = overshoot
 
         assert auto or not exists(overshoot), 'overshoot applies to the auto rescale - pass auto = True'
+        assert from_range[0] != from_range[1], f'from_range must be non-degenerate, got {from_range}'
+
+        if exists(clip):
+            assert bool(np.all(np.asarray(clip[0]) <= np.asarray(clip[1]))), f'clip low must be <= high, got {clip}'
 
         if isinstance(transforms, dict):
             transforms = [transforms]
@@ -102,6 +113,11 @@ class ActionTransformWrapper(EnvWrapper):
             return t
 
         low, high = self.bounds
+        was_py_float = isinstance(t, float)
+
+        if was_py_float:
+            t = np.asarray(t, dtype = float)
+
         orig_dtype = t.dtype if isinstance(t, np.ndarray) else None
 
         # scalar (0-dim) actions — e.g. Box(shape = (), ...) — reshape out and back
@@ -148,10 +164,10 @@ class ActionTransformWrapper(EnvWrapper):
         if was_scalar:
             rescaled = rescaled[0]
 
-        return rescaled
+        return float(rescaled) if was_py_float else rescaled
 
-    def step(self, action):
-        def transform_action(t):
+    def _transform_action(self, action):
+        def transform_leaf(t):
             if not is_float_dtype(t):
                 return t
 
@@ -180,5 +196,14 @@ class ActionTransformWrapper(EnvWrapper):
 
             return t
 
-        transformed_action = tree_map(transform_action, action)
-        return self.env.step(transformed_action)
+        return tree_map(transform_leaf, action)
+
+    def step(self, action, **kwargs):
+        transformed = self._transform_action(action)
+        return self.env.step(transformed, **kwargs) if kwargs else self.env.step(transformed)
+
+    def step_at(self, indices, actions, **kwargs):
+        from ..latent_action.helpers import _step_at_env
+
+        transformed = self._transform_action(actions)
+        return _step_at_env(self.env, indices, transformed, **kwargs)

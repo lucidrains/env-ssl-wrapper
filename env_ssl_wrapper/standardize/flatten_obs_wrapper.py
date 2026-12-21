@@ -13,6 +13,7 @@ from .helpers import (
     is_scalar,
     is_vectorized,
     maybe_transform_final_observation,
+    normalize_step_out,
 )
 
 # helpers
@@ -83,3 +84,11 @@ class FlattenObsWrapper(TransformObservationWrapper):
         obs = self.transform_obs(obs, is_vector = False)
         maybe_transform_final_observation(info, lambda final_obs: self.transform_obs(final_obs, is_vector = False))
         return obs, info
+
+    def step_at(self, indices, actions, **kwargs):
+        from ..latent_action.helpers import _step_at_env
+
+        obs, reward, terminated, truncated, info = normalize_step_out(_step_at_env(self.env, indices, actions, **kwargs))
+        obs = self.transform_obs(obs)
+        maybe_transform_final_observation(info, self.transform_obs)
+        return obs, reward, terminated, truncated, info

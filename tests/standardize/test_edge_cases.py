@@ -814,3 +814,203 @@ def test_episode_padding_reset_at_no_in_place_aliasing():
 
     reset_env_at(env, 0)
     assert torch.equal(obs0, snap)
+
+# additional edge cases
+
+def test_maybe_transform_final_observation_aliases_called_once_and_skips_none():
+    from env_ssl_wrapper import has_final_observation, maybe_transform_final_observation
+
+    calls = 0
+    def transform(x):
+        nonlocal calls
+        calls += 1
+        return x * 2
+
+    val = torch.tensor([1., 2.])
+    info = dict(final_observation = val, final_obs = val)
+    maybe_transform_final_observation(info, transform)
+
+    assert calls == 1
+    assert info['final_observation'] is info['final_obs']
+    assert torch.equal(info['final_observation'], torch.tensor([2., 4.]))
+
+    none_info = dict(final_observation = None)
+    assert not has_final_observation(none_info)
+    maybe_transform_final_observation(none_info, transform)
+    assert calls == 1
+
+def test_unpack_vector_observations_preserves_batched_tuple_obs():
+    from env_ssl_wrapper.standardize.helpers import mark_terminal_obs
+
+    obs_diff = (np.ones((4, 3)), np.ones((4, 5)))
+    info_diff = dict(final_observation = (np.full((4, 3), 2.), np.full((4, 5), 3.)))
+    mark_terminal_obs(info_diff, obs_diff, np.array([True, False, False, False]), is_vector = True)
+    assert isinstance(info_diff['final_observation'], tuple)
+    assert info_diff['final_observation'][0].shape == (4, 3)
+    assert info_diff['final_observation'][1].shape == (4, 5)
+
+    obs_same = (np.ones((4, 3)), np.ones((4, 3)))
+    info_same = dict(final_observation = (np.full((4, 3), 2.), np.full((4, 3), 3.)))
+    mark_terminal_obs(info_same, obs_same, np.array([True, False, False, False]), is_vector = True)
+    assert isinstance(info_same['final_observation'], tuple)
+    assert info_same['final_observation'][0].shape == (4, 3)
+
+def test_get_batch_size_skips_leading_string_leaves():
+    from env_ssl_wrapper.standardize.helpers import get_batch_size
+
+    obs = dict(instruction = 'pick block', state = torch.zeros(4, 8))
+    assert get_batch_size(obs) == 4
+    assert get_batch_size(dict(instruction = 'only text')) is None
+
+def test_dones_of_float_and_mixed_types():
+    from env_ssl_wrapper.standardize.helpers import dones_of
+
+    res_t = dones_of(torch.tensor([1.0, 0.0]), torch.tensor([0.0, 0.0]))
+    assert is_tensor(res_t) and res_t.dtype == torch.bool and res_t.tolist() == [True, False]
+
+    res_np = dones_of(np.array([1.0, 0.0], dtype = np.float32), np.array([0.0, 1.0], dtype = np.float32))
+    assert res_np.dtype == bool and res_np.tolist() == [True, True]
+
+    assert dones_of(1.0, 0.0) is True
+    assert dones_of(0.0, 0.0) is False
+
+def test_bfloat16_and_string_arrays_in_tensor_wrapper():
+    from env_ssl_wrapper.standardize.helpers import to_numpy
+
+    bf16 = torch.tensor([1.5, -2.0], dtype = torch.bfloat16)
+    assert np.allclose(to_numpy(bf16), [1.5, -2.0])
+
+    class MixedStringArrayEnv:
+        def reset(self, **kwargs):
+            return dict(vec = np.array([1., 2.], dtype = np.float32), labels = np.array(['a', 'b'])), {}
+
+        def step(self, action):
+            self.last_action = action
+            return self.reset()[0], 1.0, False, False, {}
+
+    env = TensorWrapper(MixedStringArrayEnv(), device = 'cpu')
+    obs, _ = env.reset()
+    assert is_tensor(obs['vec'])
+    assert isinstance(obs['labels'], np.ndarray) and obs['labels'].dtype.kind == 'U'
+
+    env.step(torch.tensor([0.5, -0.5], dtype = torch.bfloat16))
+    assert np.allclose(env.env.last_action, [0.5, -0.5])
+
+def test_action_transform_python_float_scalar_and_degenerate_guards():
+    env = ScalarActionSpaceEnv()
+    env.action_space = type('ScalarBox', (), dict(low = np.array(-2.), high = np.array(2.)))()
+
+    wrapped = ActionTransformWrapper(env, auto = True)
+    wrapped.reset()
+    wrapped.step(0.75)
+    assert isinstance(env.last_action, float) and env.last_action == pytest.approx(1.0)
+
+    with pytest.raises(AssertionError):
+        ActionTransformWrapper(env, auto = True, from_range = (1.0, 1.0))
+
+    with pytest.raises(AssertionError):
+        ActionTransformWrapper(env, clip = (2.0, -2.0))
+
+def test_time_limit_column_done_mask_and_invalid_max_timesteps():
+    with pytest.raises(AssertionError):
+        TimeLimitWrapper(ScalarActionSpaceEnv(), max_timesteps = 0)
+
+    class ColDoneVecEnv:
+        num_envs = 3
+        is_vector = True
+
+        def reset(self, **kwargs):
+            return torch.zeros(3, 2), {}
+
+        def step(self, action):
+            return (
+                torch.zeros(3, 2),
+                torch.ones(3),
+                torch.zeros((3, 1), dtype = torch.bool),
+                torch.zeros((3, 1), dtype = torch.bool),
+                {},
+            )
+
+    env = TimeLimitWrapper(ColDoneVecEnv(), max_timesteps = 2)
+    env.reset()
+    _, _, _, trunc1, _ = env.step(None)
+    assert trunc1.shape == (3, 1) and not trunc1.any()
+    _, _, _, trunc2, _ = env.step(None)
+    assert trunc2.shape == (3, 1) and trunc2.all()
+
+def test_image_wrapper_grayscale_none_final_obs_and_bicubic_uint8_no_wrap():
+    from env_ssl_wrapper.standardize.image_wrapper import process_image
+
+    class GrayEnv:
+        render_mode = 'rgb_array'
+
+        def reset(self, **kwargs):
+            return np.zeros(2), {}
+
+        def step(self, action):
+            return np.zeros(2), 1.0, True, False, {'final_observation': None}
+
+        def render(self):
+            return np.full((16, 16), 255, dtype = np.uint8)
+
+    env = ImageObservationWrapper(GrayEnv(), image_size = (8, 8))
+    obs, _ = env.reset()
+    assert obs['image'].shape == (1, 8, 8)
+    _, _, _, _, info = env.step(None)
+    assert info['final_observation'] is None
+
+    # high-contrast edge with bicubic + normalize=False must never wrap uint8 modulo 256
+    checker = torch.zeros(1, 3, 8, 8, dtype = torch.uint8)
+    checker[:, :, :, 4:] = 255
+    resized = process_image(checker, image_size = (16, 16), mode = 'bicubic', normalize = False)
+    assert resized.dtype == torch.uint8
+    assert resized[:, :, :, 0].max().item() == 0
+    assert resized[:, :, :, -1].min().item() == 255
+
+def test_find_success_probe_walks_intermediate_wrappers():
+    from env_ssl_wrapper.standardize.helpers import EnvWrapper, find_success_probe
+
+    class BaseEnv:
+        def reset(self):
+            return np.zeros(2), {}
+
+        def step(self, action):
+            return np.zeros(2), 0.0, False, False, {}
+
+    class MidSuccessWrapper(EnvWrapper):
+        def check_success(self):
+            return True
+
+    class OuterWrapper(EnvWrapper):
+        pass
+
+    probe = find_success_probe(OuterWrapper(MidSuccessWrapper(BaseEnv())))
+    assert callable(probe) and probe() is True
+
+def test_sparse_object_array_success_and_merge_infos():
+    from env_ssl_wrapper import maybe_get_success
+    from env_ssl_wrapper.standardize.vector import merge_infos
+
+    info = dict(
+        is_success = np.array([True, None], dtype = object),
+        _is_success = np.array([True, False], dtype = bool),
+    )
+    succ = maybe_get_success(info, is_vector = True)
+    assert succ is not None and succ.dtype == bool and succ.tolist() == [True, False]
+
+    merged = merge_infos([{'success': True}, {'success': None}])
+    assert merged['success'].dtype == bool and merged['success'].tolist() == [True, False]
+
+def test_multiprocessing_vec_env_legacy_seedless_reset_and_double_close():
+    from env_ssl_wrapper import MultiprocessingVecEnv
+    from env_ssl_wrapper.mocks import LegacyGymMockEnv
+
+    env = MultiprocessingVecEnv(LegacyGymMockEnv, num_envs = 1, seed = 0)
+    obs, _ = env.reset(seed = 5)
+    assert obs.shape == (1, 4)
+    slot_obs, _ = env.reset_at(0, seed = 7)
+    assert slot_obs.shape == (4,)
+
+    # double close must be idempotent
+    env.close()
+    env.close()

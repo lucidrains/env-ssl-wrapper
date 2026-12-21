@@ -5,10 +5,8 @@ from typing import Sequence
 import torch
 
 from ..standardize.helpers import (
-    default,
+    env_action_space,
     exists,
-    first_existing,
-    get_adapter,
     get_attr,
     maybe_transform_final_observation,
 )
@@ -18,7 +16,7 @@ from .helpers import HistoryWrapper
 # helpers
 
 def infer_zero_action(env, num_envs, vectorized):
-    space = default(first_existing(env, 'single_action_space', 'action_space'), get_adapter(env).action_space)
+    space = env_action_space(env)
 
     if not exists(space):
         raise ValueError(
@@ -108,7 +106,7 @@ class PastActionsWrapper(HistoryWrapper):
         out = self._attach(obs, *self._format_history(self.history, self.history_mask))
         return out, reward, terminated, truncated, info
 
-    def step_at(self, indices, actions):
-        obs, reward, terminated, truncated, info, sub_hist, sub_mask = self._step_at_with_item(indices, actions, actions)
+    def step_at(self, indices, actions, **kwargs):
+        obs, reward, terminated, truncated, info, sub_hist, sub_mask = self._step_at_with_item(indices, actions, actions, **kwargs)
         out = self._attach(obs, *self._format_history(sub_hist, sub_mask))
         return out, reward, terminated, truncated, info

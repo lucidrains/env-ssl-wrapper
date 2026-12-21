@@ -9,14 +9,16 @@ from torch.utils._pytree import tree_map
 
 from .helpers import (
     EnvWrapper,
+    collapse_done_mask,
     copy_leaf,
     copy_tree,
     dones_of,
     env_autoresets,
+    env_num_envs,
     exists,
     first_existing,
     is_vectorized,
-    to_numpy
+    to_numpy,
 )
 
 # helpers
@@ -111,87 +113,46 @@ class EpisodePaddingWrapper(EnvWrapper):
 
         return obs, info
 
-    def step(self, action, **kwargs):
-        obs, reward, terminated, truncated, info = self.env.step(action, **kwargs) if kwargs else self.env.step(action)
+    def _apply_padding(self, obs, reward, terminated, truncated, info, idx = None):
         raw_obs = obs
 
-        if self.is_vector:
-            info = info if isinstance(info, dict) else {}
+        if not self.is_vector:
+            self._last_obs = raw_obs
+            return obs, reward, terminated, truncated, info
 
-            dones = dones_of(terminated, truncated)
-            mask = to_numpy(dones).astype(bool)
-            if mask.ndim > 1:
-                mask = mask.any(axis = tuple(range(1, mask.ndim)))
+        info = info if isinstance(info, dict) else {}
+        dones = dones_of(terminated, truncated)
+        mask = collapse_done_mask(dones)
 
+        if exists(idx):
+            from ..latent_action.helpers import take_batch_indices, write_batch_indices
+
+            n_total = env_num_envs(self.env)
+            if not exists(self._is_done) or len(self._is_done) != n_total:
+                self._is_done = np.zeros(n_total, dtype = bool)
+
+            newly = mask if self.autoreset else (mask & ~self._is_done[idx])
+            self._is_done[idx] |= mask
+            done_mask = mask if self.autoreset else self._is_done[idx]
+        else:
             if not exists(self._is_done) or len(self._is_done) != len(mask):
                 self._is_done = np.zeros(len(mask), dtype = bool)
 
             # autoreset envs revive every done slot, so each done is a new
             # terminal transition; non-autoreset slots stay done until reset
 
-            newly = mask if self.autoreset else mask & ~self._is_done
+            newly = mask if self.autoreset else (mask & ~self._is_done)
             self._is_done |= mask
             done_mask = mask if self.autoreset else self._is_done
 
-            if done_mask.any():
-                assert exists(self._last_obs), 'environment needs reset before calling step. call env.reset() first'
+        if done_mask.any():
+            assert exists(self._last_obs), 'environment needs reset before calling step. call env.reset() first'
 
-                if newly.any():
-                    final_val = first_existing(info, 'final_observation', 'final_obs')
-                    value = final_val if exists(final_val) else self._last_obs
+            if newly.any():
+                final_val = first_existing(info, 'final_observation', 'final_obs')
 
-                    if not exists(self._final_obs):
-                        self._final_obs = tree_map(copy_leaf, value)
-                    else:
-                        self._final_obs = tree_map(partial(merge_final, mask = newly), self._final_obs, value)
-
-                # zero pad done slots — non-autoresetting envs stay frozen on the terminal transition,
-                # while autoresetting envs already re-emit the true terminal obs (unless told to pad anyway)
-
-                if not self.autoreset or self.pad_autoreset:
-                    obs = tree_map(partial(zero_mask, mask = done_mask), obs)
-                    stale_done = done_mask & ~newly
-                    reward = zero_mask(reward, stale_done, fill_scalar = 0.0)
-                    if 'success' in info and exists(info['success']):
-                        info['success'] = zero_mask(info['success'], stale_done, fill_scalar = False)
-
-                info['final_observation'] = self._final_obs
-                info['_final_observation'] = back_to_mask_type(dones, done_mask)
-
-        self._last_obs = raw_obs
-        return obs, reward, terminated, truncated, info
-
-    def step_at(self, indices, actions):
-        from ..latent_action.helpers import _step_at_env, take_batch_indices, write_batch_indices
-        from .helpers import env_num_envs
-
-        obs, reward, terminated, truncated, info = _step_at_env(self.env, indices, actions)
-        raw_obs = obs
-
-        if self.is_vector:
-            idx = np.asarray(indices, dtype = int)
-            info = info if isinstance(info, dict) else {}
-
-            dones = dones_of(terminated, truncated)
-            mask = to_numpy(dones).astype(bool)
-            if mask.ndim > 1:
-                mask = mask.any(axis = tuple(range(1, mask.ndim)))
-
-            n_total = env_num_envs(self.env)
-            if not exists(self._is_done) or len(self._is_done) != n_total:
-                self._is_done = np.zeros(n_total, dtype = bool)
-
-            newly = mask if self.autoreset else mask & ~self._is_done[idx]
-            self._is_done[idx] |= mask
-            done_mask = mask if self.autoreset else self._is_done[idx]
-
-            if done_mask.any():
-                assert exists(self._last_obs), 'environment needs reset before calling step. call env.reset() first'
-
-                if newly.any():
-                    final_val = first_existing(info, 'final_observation', 'final_obs')
+                if exists(idx):
                     value = final_val if exists(final_val) else take_batch_indices(self._last_obs, idx)
-
                     if not exists(self._final_obs):
                         self._final_obs = copy_tree(self._last_obs)
                     self._final_obs = write_batch_indices(
@@ -199,18 +160,46 @@ class EpisodePaddingWrapper(EnvWrapper):
                         idx[newly],
                         take_batch_indices(value, np.where(newly)[0]),
                     )
+                else:
+                    value = final_val if exists(final_val) else self._last_obs
+                    if not exists(self._final_obs):
+                        self._final_obs = tree_map(copy_leaf, value)
+                    else:
+                        self._final_obs = tree_map(partial(merge_final, mask = newly), self._final_obs, value)
 
-                if not self.autoreset or self.pad_autoreset:
-                    obs = tree_map(partial(zero_mask, mask = done_mask), obs)
-                    stale_done = done_mask & ~newly
-                    reward = zero_mask(reward, stale_done, fill_scalar = 0.0)
-                    if 'success' in info and exists(info['success']):
-                        info['success'] = zero_mask(info['success'], stale_done, fill_scalar = False)
+            # zero pad done slots — non-autoresetting envs stay frozen on the terminal transition,
+            # while autoresetting envs already re-emit the true terminal obs (unless told to pad anyway)
 
-                info['final_observation'] = take_batch_indices(self._final_obs, idx)
-                info['_final_observation'] = back_to_mask_type(dones, done_mask)
+            if not self.autoreset or self.pad_autoreset:
+                obs = tree_map(partial(zero_mask, mask = done_mask), obs)
+                stale_done = done_mask & ~newly
+                reward = zero_mask(reward, stale_done, fill_scalar = 0.0)
+                if 'success' in info and exists(info['success']):
+                    info['success'] = zero_mask(info['success'], stale_done, fill_scalar = False)
 
+            final_out = take_batch_indices(self._final_obs, idx) if exists(idx) else copy_tree(self._final_obs)
+            final_mask = back_to_mask_type(dones, done_mask)
+            info['final_observation'] = final_out
+            info['_final_observation'] = final_mask
+            if 'final_obs' in info:
+                info['final_obs'] = final_out
+            if '_final_obs' in info:
+                info['_final_obs'] = final_mask
+
+        if exists(idx):
             if exists(self._last_obs):
                 self._last_obs = write_batch_indices(copy_tree(self._last_obs), idx, raw_obs)
+        else:
+            self._last_obs = raw_obs
 
         return obs, reward, terminated, truncated, info
+
+    def step(self, action, **kwargs):
+        out = self.env.step(action, **kwargs) if kwargs else self.env.step(action)
+        return self._apply_padding(*out)
+
+    def step_at(self, indices, actions, **kwargs):
+        from ..latent_action.helpers import _step_at_env
+
+        idx = np.asarray(indices, dtype = int)
+        return self._apply_padding(*_step_at_env(self.env, indices, actions, **kwargs), idx = idx)

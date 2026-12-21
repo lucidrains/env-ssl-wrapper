@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import inspect
 from typing import Any, Callable, Sequence
 
 import numpy as np
@@ -15,15 +14,18 @@ from torch_einops_utils.shape import size
 from ..standardize.helpers import (
     EnvWrapper,
     SUCCESS_INFO_KEYS,
+    accepts_kwarg,
+    accepts_varkw,
     copy_tree,
     default,
     dones_of,
+    env_action_space,
     env_autoresets,
     env_num_envs,
+    env_observation_space,
     env_takes_torch,
     exists,
     find_success_probe,
-    first_existing,
     get_adapter,
     get_attr,
     get_batch_size,
@@ -40,6 +42,7 @@ from ..standardize.helpers import (
     standardize_success,
     to_numpy,
     truthy_attr,
+    unpack_vector_observations,
     zero_leaf,
 )
 from ..standardize.seeding import reset_env_at, write_slot_obs
@@ -62,6 +65,20 @@ from .helpers import (
     write_batch_indices,
 )
 from .interceptor import ActionInterceptor, PolicyInterceptor, StepTranslation, Translation, _normalize_obs_fn
+
+_STRIPPED_SUBSTEP_INFO_KEYS = frozenset((
+    'final_observation', '_final_observation',
+    'final_obs', '_final_obs',
+    'final_info', '_final_info',
+))
+
+def _slot_float(val, n_sub: int) -> Tensor:
+    t = as_tensor(to_numpy(val), dtype = torch.float32).reshape(-1)
+    return t.expand(n_sub).clone() if (t.numel() == 1 and n_sub > 1) else t.reshape(n_sub)
+
+def _slot_bool(val, n_sub: int) -> Tensor:
+    t = as_tensor(to_numpy(val), dtype = torch.bool).reshape(-1)
+    return t.expand(n_sub).clone() if (t.numel() == 1 and n_sub > 1) else t.reshape(n_sub)
 
 # trace
 
@@ -158,82 +175,37 @@ class LatentActionWrapper(EnvWrapper):
         assert 0. <= gamma <= 1., f'gamma must be between 0 and 1, got {gamma}'
         assert reward_mode in ('sum', 'mean', 'last'), f'unknown reward_mode {reward_mode!r}'
 
-        if not isinstance(interceptor, ActionInterceptor):
-            has_policy_opts = any((
-                exists(horizon) and int(horizon) > 1,
-                exists(obs_fn),
-                exists(latent_fn),
-                exists(action_fn),
-                exists(terminate_fn),
-                exists(abort_fn),
-                exists(inputs),
-                exists(input_fn),
-                exists(context),
-                obs_history_len > 0,
-                action_history_len > 0,
-                concat_obs_latent,
-                exists(init_state_fn),
-                exists(reset_state_fn),
-                exists(step_fn),
-                exists(freeze),
-            ))
-            use_policy = bool(closed_loop) if exists(closed_loop) else has_policy_opts
-
-            if use_policy:
-                interceptor = PolicyInterceptor(
-                    interceptor,
-                    horizon = default(horizon, 1),
-                    action_space = action_space,
-                    latent_dim = latent_dim,
-                    num_actions = num_actions,
-                    bounds = bounds,
-                    obs_fn = obs_fn,
-                    latent_fn = latent_fn,
-                    action_fn = action_fn,
-                    terminate_fn = terminate_fn,
-                    abort_fn = abort_fn,
-                    inputs = inputs,
-                    input_fn = input_fn,
-                    context = context,
-                    obs_history_len = obs_history_len,
-                    action_history_len = action_history_len,
-                    obs_pad_mode = obs_pad_mode,
-                    flatten_history = flatten_history,
-                    lower_action_dim = lower_action_dim,
-                    concat_obs_latent = concat_obs_latent,
-                    init_state_fn = init_state_fn,
-                    reset_state_fn = reset_state_fn,
-                    step_fn = step_fn,
-                    freeze = True if not exists(freeze) else bool(freeze),
-                    passthrough = bool(passthrough) if exists(passthrough) else False,
-                    record = record,
-                )
-            else:
-                interceptor = ActionInterceptor(
-                    interceptor,
-                    action_space = action_space,
-                    latent_dim = latent_dim,
-                    num_actions = num_actions,
-                    bounds = bounds,
-                    horizon = default(horizon, 1),
-                    passthrough = bool(passthrough) if exists(passthrough) else False,
-                )
-        else:
-            if exists(passthrough):
-                interceptor.passthrough = bool(passthrough)
-            if exists(horizon):
-                interceptor.horizon = max(1, int(horizon))
-            if exists(context):
-                interceptor.set_context(**context)
-            if exists(action_space) or exists(latent_dim) or exists(num_actions):
-                interceptor.action_space = default(
-                    resolve_action_space(action_space, latent_dim = latent_dim, num_actions = num_actions, bounds = bounds),
-                    interceptor.action_space,
-                )
-
-        self.interceptor = interceptor
-        self._abort_takes_env_ids = self._accepts_kwarg(interceptor.should_abort, 'env_ids')
-        self._abort_takes_varkw = self._accepts_varkw(interceptor.should_abort)
+        self.interceptor = self._resolve_interceptor(
+            interceptor,
+            action_space = action_space,
+            latent_dim = latent_dim,
+            num_actions = num_actions,
+            bounds = bounds,
+            horizon = horizon,
+            closed_loop = closed_loop,
+            obs_fn = obs_fn,
+            latent_fn = latent_fn,
+            action_fn = action_fn,
+            terminate_fn = terminate_fn,
+            abort_fn = abort_fn,
+            inputs = inputs,
+            input_fn = input_fn,
+            context = context,
+            obs_history_len = obs_history_len,
+            action_history_len = action_history_len,
+            obs_pad_mode = obs_pad_mode,
+            flatten_history = flatten_history,
+            lower_action_dim = lower_action_dim,
+            concat_obs_latent = concat_obs_latent,
+            init_state_fn = init_state_fn,
+            reset_state_fn = reset_state_fn,
+            step_fn = step_fn,
+            freeze = freeze,
+            passthrough = passthrough,
+            record = record,
+        )
+        self._abort_takes_env_ids = accepts_kwarg(self.interceptor.should_abort, 'env_ids')
+        self._abort_takes_varkw = accepts_varkw(self.interceptor.should_abort)
         self.higher_obs_fn = _normalize_obs_fn(higher_obs_fn)
         self.gamma = gamma
         self.reward_mode = reward_mode
@@ -243,8 +215,8 @@ class LatentActionWrapper(EnvWrapper):
         self.record_frames = bool(record_frames)
 
         self.adapter = get_adapter(env)
-        self.inner_action_space = default(first_existing(env, 'single_action_space', 'action_space'), self.adapter.action_space)
-        self.inner_observation_space = default(first_existing(env, 'single_observation_space', 'observation_space'), self.adapter.observation_space)
+        self.inner_action_space = env_action_space(env)
+        self.inner_observation_space = env_observation_space(env)
         self.inner_is_discrete = action_space_is_discrete(self.inner_action_space)
         self.inner_action_shape = () if self.inner_is_discrete else tuple(get_attr(self.inner_action_space, 'shape', ()) or ())
 
@@ -255,7 +227,7 @@ class LatentActionWrapper(EnvWrapper):
         else:
             self.clip_bounds = None
 
-        self._latent_action_space = interceptor.action_space
+        self._latent_action_space = self.interceptor.action_space
         obs_space = self.inner_observation_space
         if isinstance(higher_obs_fn, str):
             sp_map = default(get_attr(obs_space, 'spaces'), obs_space)
@@ -283,20 +255,78 @@ class LatentActionWrapper(EnvWrapper):
         self._obs_device = torch.device(default(get_attr(env, 'device'), 'cpu'))
 
     @staticmethod
-    def _accepts_kwarg(fn: Callable, key: str) -> bool:
-        try:
-            params = inspect.signature(fn).parameters.values()
-        except (TypeError, ValueError):
-            return False
-        return any(p.name == key or p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+    def _resolve_interceptor(
+        interceptor,
+        *,
+        action_space, latent_dim, num_actions, bounds, horizon, closed_loop,
+        obs_fn, latent_fn, action_fn, terminate_fn, abort_fn, inputs, input_fn,
+        context, obs_history_len, action_history_len, obs_pad_mode, flatten_history,
+        lower_action_dim, concat_obs_latent, init_state_fn, reset_state_fn, step_fn,
+        freeze, passthrough, record,
+    ) -> ActionInterceptor:
+        if isinstance(interceptor, ActionInterceptor):
+            if exists(passthrough):
+                interceptor.passthrough = bool(passthrough)
+            if exists(horizon):
+                interceptor.horizon = max(1, int(horizon))
+            if exists(context):
+                interceptor.set_context(**context)
+            if exists(action_space) or exists(latent_dim) or exists(num_actions):
+                interceptor.action_space = default(
+                    resolve_action_space(action_space, latent_dim = latent_dim, num_actions = num_actions, bounds = bounds),
+                    interceptor.action_space,
+                )
+            return interceptor
 
-    @staticmethod
-    def _accepts_varkw(fn: Callable) -> bool:
-        try:
-            params = inspect.signature(fn).parameters.values()
-        except (TypeError, ValueError):
-            return False
-        return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+        has_policy_opts = any((
+            exists(horizon) and int(horizon) > 1,
+            exists(obs_fn), exists(latent_fn), exists(action_fn),
+            exists(terminate_fn), exists(abort_fn), exists(inputs), exists(input_fn),
+            exists(context), obs_history_len > 0, action_history_len > 0,
+            concat_obs_latent, exists(init_state_fn), exists(reset_state_fn),
+            exists(step_fn), exists(freeze),
+        ))
+        use_policy = bool(closed_loop) if exists(closed_loop) else has_policy_opts
+
+        if use_policy:
+            return PolicyInterceptor(
+                interceptor,
+                horizon = default(horizon, 1),
+                action_space = action_space,
+                latent_dim = latent_dim,
+                num_actions = num_actions,
+                bounds = bounds,
+                obs_fn = obs_fn,
+                latent_fn = latent_fn,
+                action_fn = action_fn,
+                terminate_fn = terminate_fn,
+                abort_fn = abort_fn,
+                inputs = inputs,
+                input_fn = input_fn,
+                context = context,
+                obs_history_len = obs_history_len,
+                action_history_len = action_history_len,
+                obs_pad_mode = obs_pad_mode,
+                flatten_history = flatten_history,
+                lower_action_dim = lower_action_dim,
+                concat_obs_latent = concat_obs_latent,
+                init_state_fn = init_state_fn,
+                reset_state_fn = reset_state_fn,
+                step_fn = step_fn,
+                freeze = True if not exists(freeze) else bool(freeze),
+                passthrough = bool(passthrough) if exists(passthrough) else False,
+                record = record,
+            )
+
+        return ActionInterceptor(
+            interceptor,
+            action_space = action_space,
+            latent_dim = latent_dim,
+            num_actions = num_actions,
+            bounds = bounds,
+            horizon = default(horizon, 1),
+            passthrough = bool(passthrough) if exists(passthrough) else False,
+        )
 
     def set_context(self, **kwargs):
         self.interceptor.set_context(**kwargs)
@@ -745,7 +775,7 @@ class LatentActionWrapper(EnvWrapper):
         common_keys = None
         for step_dicts in slot_lower_infos:
             for d in step_dicts:
-                common_keys = set(d.keys()) if common_keys is None else (common_keys & set(d.keys()))
+                common_keys = (common_keys & set(d.keys())) if exists(common_keys) else set(d.keys())
 
         if not common_keys:
             return {}
@@ -810,14 +840,118 @@ class LatentActionWrapper(EnvWrapper):
             lower_success = traced['success'],
         )
 
+    def _query_closed_loop(
+        self,
+        k: int,
+        obs_before_sub,
+        higher_act_ic,
+        rows_t: Tensor,
+        act_list: list[int],
+        idx: np.ndarray,
+        prepped_ext: dict[str, Any],
+        batch_size: int,
+        last_rewards: Tensor,
+        disc_rewards: Tensor,
+        discount: Tensor,
+        ic_dev: torch.device,
+    ):
+        n_sub = len(act_list)
+        obs_sub_ic = to_torch_tree(obs_before_sub, ic_dev, float32 = True)
+        higher_sub = take_batch_indices(higher_act_ic, act_list) if exists(higher_act_ic) else None
+        sub_ext = self._slice_ext_kwargs(prepped_ext, act_list, batch_size)
+        step_kw = dict(eval_mode = self.eval_mode, step = k, env_ids = idx[act_list], **sub_ext)
+
+        if isinstance(self.interceptor, PolicyInterceptor):
+            step_kw['_runtime_ctx'] = dict(
+                last_reward = last_rewards[rows_t].to(ic_dev),
+                discounted_reward = disc_rewards[rows_t].to(ic_dev),
+                discount = discount[rows_t].to(ic_dev),
+            )
+
+        step_raw = call_translator(self.interceptor.step_lower, higher_sub, obs_sub_ic, **step_kw)
+        return self._normalize_step_lower(step_raw, n_sub, ic_dev)
+
+    def _assemble_step_info(
+        self,
+        slot_infos: list[dict],
+        slot_final_obs: list[Any],
+        slot_lower_infos: list[list[dict]],
+        cur_obs,
+        start_obs,
+        higher_act_ic,
+        trim_sub: dict[str, Any] | None,
+        ic_info: dict,
+        *,
+        raw_rewards: Tensor,
+        durations: Tensor,
+        exec_steps: Tensor,
+        lengths_t: Tensor,
+        discount: Tensor,
+        last_rewards: Tensor,
+        aborts: Tensor,
+        terms: Tensor,
+        truncs: Tensor,
+        successes: Tensor,
+        has_success_signal: bool,
+        frames_collected: list,
+        full_step: bool,
+    ) -> dict:
+        batch_size = len(slot_infos)
+        info = merge_infos(slot_infos) if batch_size > 1 else dict(slot_infos[0])
+        done_t = terms | truncs
+
+        if bool(done_t.any()) and any(exists(f) for f in slot_final_obs):
+            if not self.expects_batch and full_step:
+                info['final_observation'] = self._project_higher_obs(slot_final_obs[0])
+                info['_final_observation'] = True
+            else:
+                sample_single = squeeze_single_tree(take_batch_indices(cur_obs, [0]))
+                stacked_f = stack_trees([f if exists(f) else tree_map(zero_leaf, sample_single) for f in slot_final_obs])
+                stacked_f = to_torch_tree(stacked_f, self._obs_device) if self._returns_torch else stacked_f
+                info['final_observation'] = self._project_higher_obs(stacked_f)
+                info['_final_observation'] = self._out(done_t, full_step = full_step)
+
+        if self._inner_is_latent:
+            info['lower_info'] = self._aggregate_lower_infos(slot_lower_infos, full_step = full_step)
+
+        for key, val in ic_info.items():
+            info[key] = self._out(val, full_step = full_step)
+
+        for key, val in (
+            ('raw_reward', raw_rewards),
+            ('duration', durations),
+            ('executed_steps', exec_steps),
+            ('planned_steps', lengths_t),
+            ('discount', discount),
+            ('last_reward', last_rewards),
+            ('aborted', aborts),
+        ):
+            info[key] = self._out(val, full_step = full_step)
+
+        if has_success_signal:
+            info['success'] = self._out(successes, full_step = full_step)
+
+        if batch_size == 1 and self.num_envs == 1 and full_step:
+            info['chunk_length'] = int(exec_steps[0].item())
+
+        if frames_collected:
+            info['substep_frames'] = frames_collected
+
+        if self.trace_steps:
+            info['latent_trace'] = self._build_trace(start_obs, higher_act_ic, trim_sub, info, full_step = full_step)
+
+        return info
+
     def _execute(self, indices, higher_action, *, full_step: bool, **kwargs):
         assert exists(self._batched_obs), 'environment needs reset before calling step. call env.reset() first'
 
         idx = np.asarray(indices, dtype = int)
-        m = len(idx)
+        batch_size = len(idx)
+        assert batch_size >= 1, 'indices must be non-empty'
+
         is_passthrough = self.passthrough
         start_obs = copy_tree(take_batch_indices(self._batched_obs, idx))
-        want_frames = self.record_frames and m == 1 and self.num_envs == 1
+        want_frames = self.record_frames and batch_size == 1 and self.num_envs == 1
 
         ic_dev = self.interceptor.device
         action_space = self.inner_action_space if is_passthrough else self._latent_action_space
@@ -829,8 +963,11 @@ class LatentActionWrapper(EnvWrapper):
             higher_action = higher_action['latent']
             ext_kwargs = {**dict_extras, **ext_kwargs}
 
-        higher_act_ic = self._prep_action_with_space(higher_action, action_space, m, ic_dev, expects_batch = self.expects_batch) if exists(higher_action) else None
-        prepped_ext = self._prep_ext_kwargs(ext_kwargs, m, ic_dev, self.expects_batch)
+        higher_act_ic = (
+            self._prep_action_with_space(higher_action, action_space, batch_size, ic_dev, expects_batch = self.expects_batch)
+            if exists(higher_action) else None
+        )
+        prepped_ext = self._prep_ext_kwargs(ext_kwargs, batch_size, ic_dev, self.expects_batch)
 
         was_training = self.interceptor.training
         if self.eval_mode and was_training and not is_passthrough:
@@ -839,7 +976,7 @@ class LatentActionWrapper(EnvWrapper):
         try:
             with torch.no_grad():
                 lower_actions_ic, lengths_t, ic_info, abort_state, closed_loop = self._plan_macro_step(
-                    start_obs, higher_act_ic, m, ic_dev, env_ids = idx, **prepped_ext
+                    start_obs, higher_act_ic, batch_size, ic_dev, env_ids = idx, **prepped_ext
                 )
 
             max_steps = int(lengths_t.max().item())
@@ -853,26 +990,26 @@ class LatentActionWrapper(EnvWrapper):
             cur_obs = copy_tree(start_obs)
             final_true_obs = copy_tree(start_obs)
 
-            disc_rewards = zeros(m, dtype = torch.float32)
-            raw_rewards = zeros(m, dtype = torch.float32)
-            last_rewards = zeros(m, dtype = torch.float32)
-            durations = zeros(m, dtype = torch.float32)
-            exec_steps = zeros(m, dtype = torch.long)
-            discount = ones(m, dtype = torch.float32)
-            terms = zeros(m, dtype = torch.bool)
-            truncs = zeros(m, dtype = torch.bool)
-            successes = zeros(m, dtype = torch.bool)
-            aborts = zeros(m, dtype = torch.bool)
-            active = ones(m, dtype = torch.bool)
+            disc_rewards = zeros(batch_size, dtype = torch.float32)
+            raw_rewards = zeros(batch_size, dtype = torch.float32)
+            last_rewards = zeros(batch_size, dtype = torch.float32)
+            durations = zeros(batch_size, dtype = torch.float32)
+            exec_steps = zeros(batch_size, dtype = torch.long)
+            discount = ones(batch_size, dtype = torch.float32)
+            terms = zeros(batch_size, dtype = torch.bool)
+            truncs = zeros(batch_size, dtype = torch.bool)
+            successes = zeros(batch_size, dtype = torch.bool)
+            aborts = zeros(batch_size, dtype = torch.bool)
+            active = ones(batch_size, dtype = torch.bool)
             has_success_signal = False
 
-            slot_infos: list[dict] = [{} for _ in range(m)]
-            slot_final_obs: list[Any] = [None for _ in range(m)]
-            slot_lower_infos: list[list[dict]] = [[] for _ in range(m)]
+            slot_infos: list[dict] = [{} for _ in range(batch_size)]
+            slot_final_obs: list[Any] = [None for _ in range(batch_size)]
+            slot_lower_infos: list[list[dict]] = [[] for _ in range(batch_size)]
             frames_collected = []
 
             track_substeps = self.should_record or self.trace_steps
-            sub = self._init_substep_buf(start_obs, m, max_steps) if track_substeps else None
+            sub = self._init_substep_buf(start_obs, batch_size, max_steps) if track_substeps else None
 
             for k in range(max_steps):
                 active &= (k < lengths_t)
@@ -884,7 +1021,7 @@ class LatentActionWrapper(EnvWrapper):
                         self._check_abort(
                             k, active, aborts, cur_obs, lower_actions_ic, lengths_t,
                             disc_rewards, discount, higher_act_ic, abort_state, ic_dev, idx,
-                            ext_kwargs = prepped_ext, batch_size = m,
+                            ext_kwargs = prepped_ext, batch_size = batch_size,
                         )
                     if not bool(active.any()):
                         break
@@ -896,24 +1033,11 @@ class LatentActionWrapper(EnvWrapper):
 
                 if closed_loop:
                     with torch.no_grad():
-                        obs_sub_ic = to_torch_tree(obs_before_sub, ic_dev, float32 = True)
-                        h_act_sub = take_batch_indices(higher_act_ic, act_list) if exists(higher_act_ic) else None
-                        sub_ext = self._slice_ext_kwargs(prepped_ext, act_list, m)
-                        step_kw = dict(eval_mode = self.eval_mode, step = k, env_ids = idx[act_list], **sub_ext)
-                        if isinstance(self.interceptor, PolicyInterceptor):
-                            step_kw['_runtime_ctx'] = dict(
-                                last_reward = last_rewards[rows_t].to(ic_dev),
-                                discounted_reward = disc_rewards[rows_t].to(ic_dev),
-                                discount = discount[rows_t].to(ic_dev),
-                            )
-                        step_raw = call_translator(
-                            self.interceptor.step_lower,
-                            h_act_sub,
-                            obs_sub_ic,
-                            **step_kw,
+                        act_k, opt_done_t, step_ic_info = self._query_closed_loop(
+                            k, obs_before_sub, higher_act_ic, rows_t, act_list, idx,
+                            prepped_ext, batch_size, last_rewards, disc_rewards, discount, ic_dev,
                         )
-                        act_k, opt_done_t, step_ic_info = self._normalize_step_lower(step_raw, n_sub, ic_dev)
-                    if k == 0 and step_ic_info and n_sub == m:
+                    if k == 0 and step_ic_info and n_sub == batch_size:
                         ic_info.update(step_ic_info)
                 else:
                     act_k = lower_actions_ic[rows_t.to(ic_dev), k]
@@ -930,28 +1054,30 @@ class LatentActionWrapper(EnvWrapper):
                         frames_collected.extend(sub_frames)
                     else:
                         from ..evaluate import capture_frame
-                        if exists(fr := capture_frame(self.env)):
-                            frames_collected.append(fr)
+                        if exists(frame := capture_frame(self.env)):
+                            frames_collected.append(frame)
 
-                step_term_t = as_tensor(to_numpy(step_term)).bool().reshape(n_sub)
-                step_trunc_t = as_tensor(to_numpy(step_trunc)).bool().reshape(n_sub)
+                step_term_t = _slot_bool(step_term, n_sub)
+                step_trunc_t = _slot_bool(step_trunc, n_sub)
                 step_done_t = step_term_t | step_trunc_t
-                step_r_t = as_tensor(to_numpy(step_r)).reshape(n_sub).float()
+                step_r_t = _slot_float(step_r, n_sub)
 
                 raw_succ = maybe_get_success(sub_info, is_vector = self.expects_batch, batch_size = n_sub)
                 if exists(raw_succ):
                     has_success_signal = True
-                    step_succ_t = as_tensor(to_numpy(raw_succ)).bool().reshape(n_sub)
+                    step_succ_t = _slot_bool(raw_succ, n_sub)
                     successes[rows_t] |= step_succ_t
                 else:
                     step_succ_t = zeros(n_sub, dtype = torch.bool)
 
-                sub_dur = as_tensor(to_numpy(sub_info['duration'])).reshape(n_sub).float() if 'duration' in sub_info else ones(n_sub)
-                sub_raw_r = as_tensor(to_numpy(sub_info['raw_reward'])).reshape(n_sub).float() if 'raw_reward' in sub_info else step_r_t
-                sub_last_r = as_tensor(to_numpy(sub_info['last_reward'])).reshape(n_sub).float() if 'last_reward' in sub_info else step_r_t
+                sub_dur = _slot_float(sub_info['duration'], n_sub) if 'duration' in sub_info else ones(n_sub)
+                sub_raw_r = _slot_float(sub_info['raw_reward'], n_sub) if 'raw_reward' in sub_info else step_r_t
+                sub_last_r = _slot_float(sub_info['last_reward'], n_sub) if 'last_reward' in sub_info else step_r_t
 
                 step_true_next = copy_tree(step_obs)
                 f_obs_batch = maybe_get_final_observation(sub_info) if has_final_observation(sub_info) else None
+                if exists(f_obs_batch):
+                    f_obs_batch = unpack_vector_observations(f_obs_batch, obs = step_obs)
                 if bool(step_done_t.any()) and exists(f_obs_batch):
                     done_pos = step_done_t.nonzero(as_tuple = False).squeeze(-1).tolist()
                     step_true_next = write_batch_indices(step_true_next, done_pos, take_batch_indices(f_obs_batch, done_pos))
@@ -973,7 +1099,7 @@ class LatentActionWrapper(EnvWrapper):
                     per_slot = {
                         ik: (iv[pos] if (is_tensor(iv) or isinstance(iv, np.ndarray)) and iv.ndim >= 1 and iv.shape[0] == n_sub else iv)
                         for ik, iv in sub_info.items()
-                        if ik not in ('final_observation', '_final_observation', 'final_obs', '_final_obs', 'final_info', '_final_info')
+                        if ik not in _STRIPPED_SUBSTEP_INFO_KEYS
                     }
                     slot_infos[loc_i] = per_slot
                     if self._inner_is_latent:
@@ -1024,48 +1150,13 @@ class LatentActionWrapper(EnvWrapper):
                 trim_sub, is_passthrough,
             )
 
-        info = merge_infos(slot_infos) if m > 1 else dict(slot_infos[0])
-        done_t = terms | truncs
-
-        if bool(done_t.any()) and any(exists(f) for f in slot_final_obs):
-            if not self.expects_batch and full_step:
-                info['final_observation'] = self._project_higher_obs(slot_final_obs[0])
-                info['_final_observation'] = True
-            else:
-                sample_single = squeeze_single_tree(take_batch_indices(cur_obs, [0]))
-                stacked_f = stack_trees([f if exists(f) else tree_map(zero_leaf, sample_single) for f in slot_final_obs])
-                stacked_f = to_torch_tree(stacked_f, self._obs_device) if self._returns_torch else stacked_f
-                info['final_observation'] = self._project_higher_obs(stacked_f)
-                info['_final_observation'] = self._out(done_t, full_step = full_step)
-
-        if self._inner_is_latent:
-            info['lower_info'] = self._aggregate_lower_infos(slot_lower_infos, full_step = full_step)
-
-        for k_ic, v_ic in ic_info.items():
-            info[k_ic] = self._out(v_ic, full_step = full_step)
-
-        for k_m, v_m in (
-            ('raw_reward', raw_rewards),
-            ('duration', durations),
-            ('executed_steps', exec_steps),
-            ('planned_steps', lengths_t),
-            ('discount', discount),
-            ('last_reward', last_rewards),
-            ('aborted', aborts),
-        ):
-            info[k_m] = self._out(v_m, full_step = full_step)
-
-        if has_success_signal:
-            info['success'] = self._out(successes, full_step = full_step)
-
-        if m == 1 and self.num_envs == 1 and full_step:
-            info['chunk_length'] = int(exec_steps[0].item())
-
-        if frames_collected:
-            info['substep_frames'] = frames_collected
-
-        if self.trace_steps:
-            info['latent_trace'] = self._build_trace(start_obs, higher_act_ic, trim_sub, info, full_step = full_step)
+        info = self._assemble_step_info(
+            slot_infos, slot_final_obs, slot_lower_infos, cur_obs, start_obs, higher_act_ic, trim_sub, ic_info,
+            raw_rewards = raw_rewards, durations = durations, exec_steps = exec_steps, lengths_t = lengths_t,
+            discount = discount, last_rewards = last_rewards, aborts = aborts, terms = terms, truncs = truncs,
+            successes = successes, has_success_signal = has_success_signal, frames_collected = frames_collected,
+            full_step = full_step,
+        )
 
         obs_out = squeeze_single_tree(cur_obs) if (not self.expects_batch and full_step) else cur_obs
         obs_out = self._project_higher_obs(obs_out)

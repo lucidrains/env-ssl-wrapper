@@ -13,12 +13,12 @@ from .standardize.spaces import action_space_is_discrete
 from .standardize.seeding import _take_slot, seed_env
 from .standardize.helpers import (
     default,
+    env_action_space,
     env_autoresets,
     env_num_envs,
     env_render,
     env_takes_torch,
     exists,
-    first_existing,
     get_adapter,
     get_attr,
     is_array_like,
@@ -165,8 +165,7 @@ def to_env_action(env, action):
     if exists(chunk_shape):
         rank = len(chunk_shape) + 1
     else:
-        space = first_existing(env, 'single_action_space', 'action_space')
-        shape = get_attr(space, 'shape')
+        shape = get_attr(env_action_space(env), 'shape')
         rank = len(shape) + 1 if exists(shape) else None
 
     if exists(rank):
@@ -257,13 +256,18 @@ def save_video_frames(
     if not isinstance(path, (str, Path)):
         path, frames = frames, path
 
+    assert len(frames) > 0, 'frames must be non-empty'
+
     path = Path(path)
     path.parent.mkdir(parents = True, exist_ok = True)
 
-    imageio.mimsave(path, frames, fps = fps, macro_block_size = None)
+    if path.suffix == '.gif':
+        imageio.mimsave(path, frames, duration = 1000. / fps, loop = 0)
+    else:
+        imageio.mimsave(path, frames, fps = fps, macro_block_size = None)
 
-    if save_gif and path.suffix != '.gif':
-        imageio.mimsave(path.with_suffix('.gif'), frames, fps = fps, loop = 0)
+        if save_gif:
+            imageio.mimsave(path.with_suffix('.gif'), frames, duration = 1000. / fps, loop = 0)
 
     if exists(contact_sheet_frames) and contact_sheet_frames > 0 and len(frames) > 0:
         picks = np.linspace(0, len(frames) - 1, min(contact_sheet_frames, len(frames))).astype(int)
@@ -374,6 +378,102 @@ def safe_reset(env, seed = None):
 
     return normalize_reset_out(env.reset())
 
+# rollout helpers
+
+def _reduce_reward(reward, num_envs: int) -> torch.Tensor:
+    # reward chunks collapse to one scalar per env
+
+    reward = torch.as_tensor(to_numpy(reward), dtype = torch.float32)
+
+    while reward.ndim > 1:
+        reward = reward.sum(dim = -1)
+
+    if reward.numel() > num_envs:
+        reward = reward.reshape(num_envs, -1).sum(dim = -1)
+
+    return reward if reward.numel() == num_envs else reward.expand(num_envs)
+
+def _resolve_step_lengths(info, num_envs: int) -> torch.Tensor:
+    step_len = None
+
+    if isinstance(info, dict):
+        raw_len = info.get('duration') if exists(info.get('duration')) else info.get('chunk_length')
+        if exists(raw_len):
+            step_len = torch.as_tensor(to_numpy(raw_len), dtype = torch.float32).reshape(-1)
+
+    if not exists(step_len):
+        return torch.ones(num_envs, dtype = torch.float32)
+
+    return step_len.expand(num_envs) if (step_len.numel() == 1 and num_envs > 1) else step_len
+
+def _broadcast_bool_flags(val, num_envs: int) -> np.ndarray:
+    arr = to_numpy(val).astype(bool).reshape(-1)
+    return np.broadcast_to(arr, (num_envs,)).copy() if (arr.size == 1 and num_envs > 1) else arr
+
+class _EpisodeTraces:
+    def __init__(self, num_envs: int, enabled: bool):
+        self.num_envs = num_envs
+        self.enabled = enabled
+        self.clear_all()
+
+    def clear_slot(self, i: int):
+        self.states[i] = []
+        self.actions[i] = []
+        self.rewards[i] = []
+        self.goals[i] = []
+        self.infos[i] = []
+
+    def clear_all(self):
+        n = self.num_envs
+        self.states = [[] for _ in range(n)]
+        self.actions = [[] for _ in range(n)]
+        self.rewards = [[] for _ in range(n)]
+        self.goals = [[] for _ in range(n)]
+        self.infos = [[] for _ in range(n)]
+
+    def record(self, active, actor_obs, unscaled_action, reward, current_goal, info):
+        if not self.enabled:
+            return
+
+        obs_np = tree_map(to_numpy, actor_obs)
+        act_np = tree_map(to_numpy, unscaled_action)
+        rew_flat = reward.reshape(-1)
+        n = self.num_envs
+
+        for i in np.where(active)[0]:
+            self.states[i].append(_take_slot(obs_np, i, n) if n > 1 else obs_np)
+            self.actions[i].append(_take_slot(act_np, i, n) if n > 1 else act_np)
+            self.rewards[i].append(float(rew_flat[i].item()))
+            if exists(current_goal):
+                self.goals[i].append(to_numpy(current_goal[i]))
+            self.infos[i].append(_take_slot(info, i, n) if n > 1 else info)
+
+    def snapshot(self, i: int) -> dict:
+        return dict(
+            states = list(self.states[i]),
+            actions = list(self.actions[i]),
+            rewards = list(self.rewards[i]),
+            goals = list(self.goals[i]),
+            infos = list(self.infos[i]),
+        )
+
+def _save_video_candidates(video_candidates, video_path, video_episodes, fps, save_gif, contact_sheet_frames) -> list[str]:
+    video_candidates.sort(key = lambda c: (c[0], c[1], -c[2]), reverse = True)
+    saved = []
+
+    for idx, (_, _, _, cand_frames) in enumerate(video_candidates[:video_episodes]):
+        path = video_path_at(video_path, idx)
+        save_video_frames(
+            path,
+            cand_frames,
+            fps = fps,
+            save_gif = save_gif,
+            contact_sheet_frames = contact_sheet_frames
+        )
+        saved.append(path)
+
+    return saved
+
 # evaluate
 
 @torch.no_grad()
@@ -428,7 +528,6 @@ def evaluate_actor(
         obs, info = safe_reset(env, seed)
         reset_info = info
         batched = is_vectorized(env)
-
         current_goal = resolve_goal(goal, obs, info, device, num_envs)
 
         returns = torch.zeros(num_envs)
@@ -437,20 +536,14 @@ def evaluate_actor(
         active = np.ones(num_envs, dtype = bool)
 
         done_returns, done_lengths, videos, frames, video_candidates = [], [], [], [], []
-        collect_trace = callable(on_episode)
-        ep_states = [[] for _ in range(num_envs)]
-        ep_actions = [[] for _ in range(num_envs)]
-        ep_rewards = [[] for _ in range(num_envs)]
-        ep_goals = [[] for _ in range(num_envs)]
-        ep_infos = [[] for _ in range(num_envs)]
+        traces = _EpisodeTraces(num_envs, enabled = callable(on_episode))
         stop_early = False
 
         while len(done_returns) < episodes and not stop_early:
             want_video = record and (not select_first or len(done_returns) < video_episodes)
 
             if want_video and not frames:
-                frame = capture_frame(env)
-                if exists(frame):
+                if exists(frame := capture_frame(env)):
                     frames.append(frame)
 
             actor_obs = obs_transform(obs) if exists(obs_transform) else obs
@@ -463,69 +556,33 @@ def evaluate_actor(
                 if action_scale != 1. else unscaled_action
             )
 
-            action = to_env_action(env, raw_action)
-
-            obs, reward, terminated, truncated, info = normalize_step_out(env.step(action))
+            obs, reward, terminated, truncated, info = normalize_step_out(env.step(to_env_action(env, raw_action)))
 
             if want_video:
                 sub_frames = info.get('substep_frames') if isinstance(info, dict) else None
                 if exists(sub_frames) and len(sub_frames) > 0:
                     frames.extend(sub_frames)
-                else:
-                    frame = capture_frame(env)
-                    if exists(frame):
-                        frames.append(frame)
+                elif exists(frame := capture_frame(env)):
+                    frames.append(frame)
 
-            # reward chunks collapse to one scalar per env
-
-            reward = torch.as_tensor(to_numpy(reward), dtype = torch.float32)
-
-            while reward.ndim > 1:
-                reward = reward.sum(dim = -1)
-
-            if reward.numel() > num_envs:
-                reward = reward.reshape(num_envs, -1).sum(dim = -1)
-
-            reward = reward if reward.numel() == num_envs else reward.expand(num_envs)
+            reward = _reduce_reward(reward, num_envs)
+            step_len = _resolve_step_lengths(info, num_envs)
             active_t = torch.from_numpy(active)
 
-            if collect_trace:
-                obs_np = tree_map(to_numpy, actor_obs)
-                act_np = tree_map(to_numpy, unscaled_action)
-                rew_flat = reward.reshape(-1)
-
-                for i in np.where(active)[0]:
-                    ep_states[i].append(_take_slot(obs_np, i, num_envs) if num_envs > 1 else obs_np)
-                    ep_actions[i].append(_take_slot(act_np, i, num_envs) if num_envs > 1 else act_np)
-                    ep_rewards[i].append(float(rew_flat[i].item()))
-                    if exists(current_goal):
-                        ep_goals[i].append(to_numpy(current_goal[i]))
-                    ep_infos[i].append(_take_slot(info, i, num_envs) if num_envs > 1 else info)
+            traces.record(active, actor_obs, unscaled_action, reward, current_goal, info)
 
             if isinstance(goal, str) or callable(goal):
                 next_goal = resolve_goal(goal, obs, info, device, num_envs)
                 if exists(next_goal):
                     current_goal = next_goal
 
-            step_len = None
-            if isinstance(info, dict):
-                if exists(info.get('duration')):
-                    step_len = torch.as_tensor(to_numpy(info['duration']), dtype = torch.float32).reshape(-1)
-                elif exists(info.get('chunk_length')):
-                    step_len = torch.as_tensor(to_numpy(info['chunk_length']), dtype = torch.float32).reshape(-1)
-
-            if not exists(step_len):
-                step_len = torch.ones(num_envs, dtype = torch.float32)
-            elif step_len.numel() == 1 and num_envs > 1:
-                step_len = step_len.expand(num_envs)
-
             returns += torch.where(active_t, reward, 0.)
             lengths += torch.where(active_t, step_len, 0.)
             steps += torch.where(active_t, 1, 0)
 
-            term_np = to_numpy(terminated).astype(bool).reshape(-1)
-            trunc_np = to_numpy(truncated).astype(bool).reshape(-1)
-            done = (term_np | trunc_np).copy()
+            term_np = _broadcast_bool_flags(terminated, num_envs)
+            trunc_np = _broadcast_bool_flags(truncated, num_envs)
+            done = term_np | trunc_np
 
             if exists(max_steps):
                 done |= to_numpy(steps >= max_steps).reshape(-1)
@@ -558,17 +615,14 @@ def evaluate_actor(
                     info = _take_slot(info, i, num_envs) if num_envs > 1 else info,
                     reset_info = _take_slot(reset_info, i, num_envs) if num_envs > 1 else reset_info,
                     frames = list(frames),
-                    states = list(ep_states[i]),
-                    actions = list(ep_actions[i]),
-                    rewards = list(ep_rewards[i]),
-                    goals = list(ep_goals[i]),
-                    infos = list(ep_infos[i]),
+                    **traces.snapshot(i),
                     env = env
                 )
 
                 if callable(on_episode):
                     on_episode(ep_data)
 
+                succeeded = episode_succeeded(ep_data, success_threshold)
                 accepted_video = True
 
                 if record and frames:
@@ -586,17 +640,18 @@ def evaluate_actor(
                         score = ep_return if video_select == 'best' else video_select(ep_data)
                         accepted_video = exists(score) and not (isinstance(score, (bool, np.bool_)) and not bool(score))
                         if accepted_video:
-                            video_candidates.append((score, episode, list(frames)))
+                            priority = int(succeeded) if (video_select == 'best' and exists(success_threshold)) else 0
+                            video_candidates.append((priority, score, episode, list(frames)))
 
                 returns[i] = 0.
                 lengths[i] = 0.
                 steps[i] = 0
                 active[i] = False
 
-                if collect_trace:
-                    ep_states[i], ep_actions[i], ep_rewards[i], ep_goals[i], ep_infos[i] = [], [], [], [], []
+                if traces.enabled:
+                    traces.clear_slot(i)
 
-                if stop_on_success and accepted_video and episode_succeeded(ep_data, success_threshold):
+                if stop_on_success and accepted_video and succeeded:
                     stop_early = True
                     break
 
@@ -615,25 +670,14 @@ def evaluate_actor(
                     lengths.zero_()
                     steps.zero_()
                     active[:] = True
-                    if collect_trace:
-                        for j in range(num_envs):
-                            ep_states[j], ep_actions[j], ep_rewards[j], ep_goals[j], ep_infos[j] = [], [], [], [], []
+                    traces.clear_all()
                 elif env_autoresets(env):
                     active[newly_done] = True
 
         if record and not select_first and video_candidates:
-            video_candidates.sort(key = lambda c: (c[0], -c[1]), reverse = True)
-
-            for idx, (_, _, cand_frames) in enumerate(video_candidates[:video_episodes]):
-                path = video_path_at(video_path, idx)
-                save_video_frames(
-                    path,
-                    cand_frames,
-                    fps = fps,
-                    save_gif = save_gif,
-                    contact_sheet_frames = contact_sheet_frames
-                )
-                videos.append(path)
+            videos.extend(_save_video_candidates(
+                video_candidates, video_path, video_episodes, fps, save_gif, contact_sheet_frames
+            ))
     finally:
         if owns_env:
             safe_close(env)

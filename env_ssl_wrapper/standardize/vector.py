@@ -48,7 +48,9 @@ def merge_infos(infos):
     # preserve sparse per-env success signals even when only some slots emit them
     # (e.g. environments that only report `success` / `is_success` on episode end)
 
-    if 'success' not in out:
+    needs_success = 'success' not in out or (isinstance(out['success'], np.ndarray) and out['success'].dtype == object)
+
+    if needs_success:
         slot_succ = [maybe_get_success(info, is_vector = False) for info in infos]
         if any(exists(v) for v in slot_succ):
             tensor_dev = next((v.device for v in slot_succ if is_tensor(v)), None)
@@ -86,8 +88,18 @@ def exec_worker_cmd(env, cmd, payload):
         return obs, reward, terminated, truncated, info, final_obs
 
     if cmd == 'reset':
-        kwargs = payload or {}
-        return env.reset(**kwargs)
+        kwargs = dict(payload or {})
+        try:
+            return env.reset(**kwargs)
+        except TypeError:
+            if 'seed' not in kwargs:
+                raise
+            seed = kwargs.pop('seed')
+            try:
+                env.seed(seed)
+            except Exception:
+                pass
+            return env.reset(**kwargs)
 
     if cmd == 'seed':
         try:
@@ -190,7 +202,7 @@ def shutdown(conns, procs):
     for conn in conns:
         try:
             conn.send(('close', None))
-        except (EOFError, BrokenPipeError, OSError):
+        except (EOFError, BrokenPipeError, OSError, ValueError):
             pass
 
     for proc in procs:

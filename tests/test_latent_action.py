@@ -1482,3 +1482,132 @@ def test_latent_action_sync_vec_same_step_nested_hierarchy_and_offline_rollout_s
     assert plain_bank.paired_data().success.tolist() == [False]
     assert plain_bank.paired_data().lower_success.tolist() == [[False, False]]
 
+def test_latent_action_step_at_through_lower_wrappers():
+    class DictContEnv:
+        observation_space = gym.spaces.Dict({
+            'a': gym.spaces.Box(-1., 1., (2,), dtype = np.float32),
+            'b': gym.spaces.Box(-1., 1., (2,), dtype = np.float32),
+        })
+        action_space = gym.spaces.Box(-2., 2., (2,), dtype = np.float32)
+
+        def __init__(self):
+            self.t = 0
+            self.last_action = None
+
+        def reset(self, **kwargs):
+            self.t = 0
+            return dict(a = np.zeros(2, dtype = np.float32), b = np.ones(2, dtype = np.float32)), {}
+
+        def step(self, action):
+            self.t += 1
+            self.last_action = np.asarray(action, dtype = np.float32)
+            return (
+                dict(a = np.full(2, float(self.t), dtype = np.float32), b = np.ones(2, dtype = np.float32)),
+                1.0,
+                False,
+                False,
+                {},
+            )
+
+    # heterogeneous horizons (1 vs 2) force per-slot step_at through every lower wrapper
+    bank = ActionBankInterceptor([
+        np.array([[[0.5, 0.5]]], dtype = np.float32),
+        np.array([[[1.0, 0.0], [0.0, 1.0]]], dtype = np.float32),
+    ])
+    env = LatentActionWrapper(
+        [DictContEnv(), DictContEnv()],
+        bank,
+        lower_wrappers = [
+            ('action_transform', dict(auto = True)),
+            ('time_limit', dict(max_timesteps = 5)),
+            'flatten_obs',
+            'state_norm',
+        ],
+    )
+    assert env._can_step_subset is True
+
+    obs, _ = env.reset()
+    assert obs.shape == (2, 4)
+
+    obs, rew, term, trunc, info = env.step(torch.tensor([0, 1]))
+    assert obs.shape == (2, 4)
+    assert info['executed_steps'].tolist() == [1, 2]
+
+def test_policy_interceptor_multidim_bernoulli_and_call_translator_kwarg_overlap():
+    from torch.distributions import Bernoulli
+    from env_ssl_wrapper.latent_action.helpers import call_translator
+
+    class MultiBinaryPolicy(nn.Module):
+        def forward(self, obs, z):
+            return Bernoulli(probs = torch.tensor([[0.9, 0.1, 0.8]]).expand(obs.shape[0], -1))
+
+    ic = PolicyInterceptor(MultiBinaryPolicy(), latent_dim = 2, horizon = 1)
+    out = ic.step_lower(torch.zeros(2, 2), torch.zeros(2, 4), eval_mode = True)
+    assert out.action.shape == (2, 3)
+    assert out.action.tolist() == [[1, 0, 1], [1, 0, 1]]
+
+    # positional param matching kwarg name must not raise multiple values TypeError
+    def fn_overlap(action, goal):
+        return action + goal
+
+    res = call_translator(fn_overlap, torch.ones(2), torch.zeros(2), goal = torch.full((2,), 5.))
+    assert torch.allclose(res, torch.ones(2))
+
+def test_latent_action_scalar_duration_and_raw_sync_vec_final_obs():
+    from gymnasium.vector import AutoresetMode, SyncVectorEnv
+
+    class ShortBoxEnv(gym.Env):
+        observation_space = gym.spaces.Box(-1., 1., (2,), dtype = np.float32)
+        action_space = gym.spaces.Discrete(2)
+
+        def __init__(self, term_at = 2):
+            self.term_at = term_at
+            self.t = 0
+
+        def reset(self, *, seed = None, options = None):
+            self.t = 0
+            return np.zeros(2, dtype = np.float32), {}
+
+        def step(self, action):
+            self.t += 1
+            return np.full(2, float(self.t), dtype = np.float32), 1.0, self.t >= self.term_at, False, {}
+
+    vec = SyncVectorEnv([lambda: ShortBoxEnv(1), lambda: ShortBoxEnv(3)], autoreset_mode = AutoresetMode.SAME_STEP)
+    bank = ActionBankInterceptor(np.array([[0, 0], [1, 1]], dtype = np.int64))
+    env = LatentActionWrapper(vec, bank)
+    env.reset()
+    obs, rew, term, trunc, info = env.step(torch.tensor([0, 1]))
+    assert term.tolist() == [True, False]
+    assert info['executed_steps'].tolist() == [1, 2]
+    vec.close()
+
+    # scalar duration in sub_info with num_envs > 1 must broadcast cleanly
+    class ScalarDurVecEnv:
+        num_envs = 2
+        is_vector = True
+        action_space = gym.spaces.Discrete(2)
+        observation_space = gym.spaces.Box(-1., 1., (2,), dtype = np.float32)
+
+        def reset(self, **kwargs):
+            return np.zeros((2, 2), dtype = np.float32), {}
+
+        def step(self, action):
+            return np.ones((2, 2), dtype = np.float32), np.ones(2), np.zeros(2, dtype = bool), np.zeros(2, dtype = bool), {'duration': 3.0}
+
+    bank2 = ActionBankInterceptor(np.array([[0], [1]], dtype = np.int64))
+    env2 = LatentActionWrapper(ScalarDurVecEnv(), bank2)
+    env2.reset()
+    _, _, _, _, info2 = env2.step(torch.tensor([0, 1]))
+    assert info2['duration'].tolist() == [3.0, 3.0]
+
+def test_buffer_validation_edge_cases():
+    from env_ssl_wrapper import PairedBuffer, StreamBuffer
+
+    buf = StreamBuffer(capacity = 32)
+    with pytest.raises(AssertionError):
+        buf.add_rollout(torch.zeros(4, 2), torch.zeros(4))
+
+    pb = PairedBuffer(capacity = 16)
+    with pytest.raises(AssertionError):
+        pb.sample(0)
+

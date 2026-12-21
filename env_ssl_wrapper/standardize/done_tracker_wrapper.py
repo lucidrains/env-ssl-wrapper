@@ -5,13 +5,13 @@ import numpy as np
 from .auto_batched_wrapper import AutoBatchedWrapper
 from .helpers import (
     EnvWrapper,
+    collapse_done_mask,
     dones_of,
     env_autoresets,
     env_num_envs,
     exists,
     get_batch_size,
     is_vectorized,
-    to_numpy,
 )
 
 # classes
@@ -91,51 +91,37 @@ class DoneTrackerWrapper(EnvWrapper):
         self.reset_done([index])
         return out
 
-    def step(self, action, **kwargs):
-        assert not self.needs_reset, 'environment needs reset before calling step. call env.reset() first'
+    def _record_step(self, terminated, truncated, info, active_mask, idx = None):
+        dones_np = collapse_done_mask(dones_of(terminated, truncated))
 
-        active_before = self.active_mask
-
-        obs, reward, terminated, truncated, info = self.env.step(action, **kwargs) if kwargs else self.env.step(action)
-
-        dones = dones_of(terminated, truncated)
-        dones_np = to_numpy(dones).astype(bool)
-        if dones_np.ndim > 1:
-            dones_np = dones_np.any(axis = tuple(range(1, dones_np.ndim)))
-
-        self.episode_lengths[active_before] += 1
-        self.is_done |= dones_np
+        if exists(idx):
+            self.episode_lengths[idx[active_mask]] += 1
+            self.is_done[idx] |= dones_np
+        else:
+            self.episode_lengths[active_mask] += 1
+            self.is_done |= dones_np
 
         if isinstance(info, dict):
-            info['episode_lengths'] = self.episode_lengths.copy()
+            info['episode_lengths'] = (self.episode_lengths[idx] if exists(idx) else self.episode_lengths).copy()
 
             if self.all_done:
                 info.update(needs_reset = self.needs_reset, all_done = True)
 
+    def step(self, action, **kwargs):
+        assert not self.needs_reset, 'environment needs reset before calling step. call env.reset() first'
+
+        active_before = self.active_mask
+        obs, reward, terminated, truncated, info = self.env.step(action, **kwargs) if kwargs else self.env.step(action)
+        self._record_step(terminated, truncated, info, active_before)
         return obs, reward, terminated, truncated, info
 
-    def step_at(self, indices, actions):
+    def step_at(self, indices, actions, **kwargs):
         from ..latent_action.helpers import _step_at_env
 
         assert not self.needs_reset, 'environment needs reset before calling step. call env.reset() first'
 
         idx = np.asarray(indices, dtype = int)
         active_sub = self.active_mask[idx]
-
-        obs, reward, terminated, truncated, info = _step_at_env(self.env, indices, actions)
-
-        dones = dones_of(terminated, truncated)
-        dones_np = to_numpy(dones).astype(bool)
-        if dones_np.ndim > 1:
-            dones_np = dones_np.any(axis = tuple(range(1, dones_np.ndim)))
-
-        self.episode_lengths[idx[active_sub]] += 1
-        self.is_done[idx] |= dones_np
-
-        if isinstance(info, dict):
-            info['episode_lengths'] = self.episode_lengths[idx].copy()
-
-            if self.all_done:
-                info.update(needs_reset = self.needs_reset, all_done = True)
-
+        obs, reward, terminated, truncated, info = _step_at_env(self.env, indices, actions, **kwargs)
+        self._record_step(terminated, truncated, info, active_sub, idx = idx)
         return obs, reward, terminated, truncated, info

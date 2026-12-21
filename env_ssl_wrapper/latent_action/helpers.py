@@ -16,12 +16,12 @@ from ..standardize.helpers import (
     EnvWrapper,
     default,
     dones_of,
+    env_action_space,
     env_autoresets,
+    env_observation_space,
     env_takes_torch,
     exists,
     find_success_probe,
-    first_existing,
-    get_adapter,
     get_attr,
     instantiate_env,
     is_scalar,
@@ -137,7 +137,7 @@ def expand_single_tree(tree):
     def expand(leaf):
         if is_tensor(leaf) or isinstance(leaf, np.ndarray):
             return rearrange(leaf, '... -> 1 ...')
-        return leaf if isinstance(leaf, (list, tuple)) else [leaf]
+        return [leaf]
 
     return tree_map(expand, tree)
 
@@ -157,9 +157,6 @@ def take_batch_indices(tree, indices):
             return leaf[as_tensor(idx_list, device = leaf.device, dtype = torch.long)]
         if isinstance(leaf, np.ndarray):
             return leaf[np.asarray(idx_list, dtype = int)]
-        if isinstance(leaf, (list, tuple)):
-            picked = [leaf[i] for i in idx_list]
-            return tuple(picked) if isinstance(leaf, tuple) else picked
         return leaf
 
     return tree_map(take, tree)
@@ -170,16 +167,12 @@ def write_batch_indices(target_tree, indices, values_tree):
     def write(dst, src):
         if is_tensor(dst):
             out = dst.clone()
-            out[as_tensor(idx_np, device = out.device, dtype = torch.long)] = as_tensor(src, device = out.device, dtype = out.dtype)
+            val = src.detach().to(device = out.device, dtype = out.dtype) if is_tensor(src) else as_tensor(src, device = out.device, dtype = out.dtype)
+            out[as_tensor(idx_np, device = out.device, dtype = torch.long)] = val
             return out
         if isinstance(dst, np.ndarray):
             out = dst.copy()
             out[idx_np] = np.asarray(src, dtype = out.dtype)
-            return out
-        if isinstance(dst, list) and isinstance(src, (list, tuple)) and len(src) == len(idx_np):
-            out = list(dst)
-            for pos, i in enumerate(idx_np.tolist()):
-                out[i] = src[pos]
             return out
         return dst
 
@@ -210,20 +203,22 @@ def call_translator(fn: Callable, action, obs, *, step: int | None = None, **kwa
     has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
     names = {p.name for p in params}
 
-    accepted = {k: v for k, v in kwargs.items() if k != 'eval_mode' and (has_varkw or k in names)}
-    if 'eval_mode' in names and 'eval_mode' in kwargs:
-        accepted['eval_mode'] = kwargs['eval_mode']
-
     args = [action, obs, step] if exists(step) else [action, obs]
     if not has_varargs:
         args = args[:len(pos_names)]
 
-    if exists(step) and len(args) < 3 and 'step' in names:
+    bound_pos = set(pos_names[:len(args)])
+
+    accepted = {k: v for k, v in kwargs.items() if k != 'eval_mode' and k not in bound_pos and (has_varkw or k in names)}
+    if 'eval_mode' in names and 'eval_mode' in kwargs and 'eval_mode' not in bound_pos:
+        accepted['eval_mode'] = kwargs['eval_mode']
+
+    if exists(step) and len(args) < 3 and 'step' in names and 'step' not in bound_pos:
         accepted['step'] = step
 
     if len(args) < 2:
         for obs_key in ('obs', 'state', 'states'):
-            if obs_key in names and obs_key not in pos_names[:1]:
+            if obs_key in names and obs_key not in bound_pos:
                 accepted[obs_key] = obs
                 break
 
@@ -342,16 +337,16 @@ def _step_sync_vec_at(env, indices, actions):
         env.envs,
         indices,
         actions,
-        single_space = first_existing(env, 'single_action_space', 'action_space'),
+        single_space = env_action_space(env),
         takes_torch = False,
         mode_name = getattr(get_attr(env, 'autoreset_mode'), 'name', 'SAME_STEP'),
         autoreset_flags = get_attr(env, '_autoreset_envs'),
         obs_cache = get_attr(env, '_env_obs'),
     )
 
-def _step_at_env(env, indices, actions):
+def _step_at_env(env, indices, actions, **kwargs):
     if callable(getattr(type(env), 'step_at', None)):
-        return env.step_at(indices, actions)
+        return env.step_at(indices, actions, **kwargs) if kwargs else env.step_at(indices, actions)
     if _is_sync_vec(env):
         return _step_sync_vec_at(env, indices, actions)
     raise NotImplementedError(f'{type(env).__name__} does not support per-slot step_at')
@@ -374,9 +369,8 @@ class _SubEnvList:
         self.autoresets = bool(autoreset)
 
         first = self.envs[0]
-        adapter = get_adapter(first)
-        self.single_action_space = default(first_existing(first, 'single_action_space', 'action_space'), adapter.action_space)
-        self.single_observation_space = default(first_existing(first, 'single_observation_space', 'observation_space'), adapter.observation_space)
+        self.single_action_space = env_action_space(first)
+        self.single_observation_space = env_observation_space(first)
         self.action_space = self.single_action_space
         self.observation_space = self.single_observation_space
         self._is_discrete = action_space_is_discrete(self.single_action_space)
@@ -386,6 +380,7 @@ class _SubEnvList:
     def seed(self, seed: int | None):
         if not exists(seed):
             return
+        from ..standardize.helpers import get_adapter
         for i, e in enumerate(self.envs):
             try:
                 get_adapter(e).seed(int(seed) + i)
@@ -405,6 +400,7 @@ class _SubEnvList:
     def reset(self, seed = None, **kwargs):
         if isinstance(seed, (list, tuple, np.ndarray)):
             seeds = [int(s) if exists(s) else None for s in seed]
+            assert len(seeds) == self.num_envs, f'expected {self.num_envs} seeds, got {len(seeds)}'
         elif exists(seed):
             seeds = [int(seed) + i for i in range(self.num_envs)]
         else:

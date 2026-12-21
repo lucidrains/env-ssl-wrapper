@@ -66,11 +66,11 @@ class StandardizeWrapper(EnvWrapper):
 
         return obs, reward, terminated, truncated, info
 
-    def step_at(self, indices, actions):
+    def step_at(self, indices, actions, **kwargs):
         from ..latent_action.helpers import _step_at_env
         from .helpers import normalize_step_out
 
-        obs, reward, terminated, truncated, info = normalize_step_out(_step_at_env(self.env, indices, actions))
+        obs, reward, terminated, truncated, info = normalize_step_out(_step_at_env(self.env, indices, actions, **kwargs))
         info = info if isinstance(info, dict) else {}
 
         dones = dones_of(terminated, truncated)

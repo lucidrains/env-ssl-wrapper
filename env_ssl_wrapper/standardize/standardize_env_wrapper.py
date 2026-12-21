@@ -93,10 +93,10 @@ class StandardizeEnvWrapper(EnvWrapper):
     def step(self, action, **kwargs):
         return self.env.step(action, **kwargs) if kwargs else self.env.step(action)
 
-    def step_at(self, indices, actions):
+    def step_at(self, indices, actions, **kwargs):
         from ..latent_action.helpers import _step_at_env
 
-        return _step_at_env(self.env, indices, actions)
+        return _step_at_env(self.env, indices, actions, **kwargs)
 
 # aliases
 

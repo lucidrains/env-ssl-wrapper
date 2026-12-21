@@ -33,7 +33,7 @@ from env_ssl_wrapper.standardize.helpers import (
     normalize_step_out,
     to_numpy,
 )
-from env_ssl_wrapper.standardize.seeding import reset_env_at, write_slot_obs
+from env_ssl_wrapper.standardize.seeding import _take_slot, reset_env_at, write_slot_obs
 
 # helpers
 
@@ -232,7 +232,7 @@ def _frontier(p, counts, positions, *, threshold = .25, min_count = 2, kernel = 
         return torch.zeros_like(levels).index_add_(0, inv, x)
 
     if exists(counts) and min_count > 0:
-        c = counts.to(p.dtype).clamp(min = 0.)
+        c = torch.where(torch.isnan(p), 0., counts.to(p.dtype).clamp(min = 0.))
         level_c = scatter_sum(c)
         level_p = scatter_sum(p_clean * c) / level_c.clamp(min = 1e-12)
 
@@ -505,6 +505,15 @@ def parse_bank(spec) -> tuple[list, BankGroup, dict[str, BankGroup]]:
     # parse a nested bank spec into (leaves, root, post-order groups_by_name)
     leaves: list = []
     groups: dict[str, BankGroup] = {}
+    auto_idx = 0
+
+    def next_auto_name() -> str:
+        nonlocal auto_idx
+        while f'group_{auto_idx}' in groups:
+            auto_idx += 1
+        name = f'group_{auto_idx}'
+        auto_idx += 1
+        return name
 
     def parse(node, is_root: bool = False) -> int | BankGroup:
         if not is_group_spec(node):
@@ -517,7 +526,8 @@ def parse_bank(spec) -> tuple[list, BankGroup, dict[str, BankGroup]]:
 
         children = [parse(child) for child in raw_children]
         depth = 1 + max(0 if isinstance(c, int) else c.depth for c in children)
-        name = (node.get('name') if is_dict else None) or ('root' if is_root else f'group_{len(groups)}')
+        explicit_name = node.get('name') if is_dict else None
+        name = explicit_name or ('root' if is_root else next_auto_name())
         assert name not in groups, f'group names must be unique, got duplicate {name!r}'
 
         hparams = {
@@ -678,7 +688,7 @@ class SGSSampler:
         # Eq. (2): floor weights at eps, form logits, softmax at T_eff
         tempered = (weights.clamp(min = self.eps) + self.eps) ** (1. / self._effective_temperature())
         total = tempered.sum()
-        return tempered / total if total > 0. else torch.full_like(tempered, 1. / len(tempered))
+        return tempered / total if (torch.isfinite(total) and total > 0.) else torch.full_like(tempered, 1. / len(tempered))
 
     def _mix_uniform(self, probs: Tensor) -> Tensor:
         # global uniform floor over leaves so flat and nested banks behave consistently
@@ -1063,13 +1073,15 @@ class SGSWrapper(EnvWrapper):
         return [None] * self.num_matches, self._per_match(cid, int, 'max'), False
 
     def _write_match_obs(self, obs, slot_obs, match_idx: int):
+        obs = copy_tree(obs)
+
         if self.num_players == 1:
             return write_slot_obs(obs, slot_obs, match_idx)
 
         # In multi-player self-play, slot_obs has leading dim `num_players` (one obs per player in the match)
         indices = self._match_stream_indices(match_idx)
         for p, stream_idx in enumerate(indices):
-            p_obs = {k: v[p] for k, v in slot_obs.items()} if isinstance(slot_obs, dict) else slot_obs[p]
+            p_obs = _take_slot(slot_obs, p, self.num_players)
             obs = write_slot_obs(obs, p_obs, stream_idx)
         return obs
 

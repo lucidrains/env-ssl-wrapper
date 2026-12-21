@@ -216,8 +216,8 @@ class AutoBatchedWrapper(EnvWrapper):
 
         return obs, reward, terminated, truncated, info
 
-    def step_at(self, indices, actions):
+    def step_at(self, indices, actions, **kwargs):
         from ..latent_action.helpers import _step_at_env
 
         actions = maybe_squeeze_dim(actions, shape_tree = self.action_shape_tree, is_vector = self.is_vector, prepend_batch = self.prepend_batch)
-        return _step_at_env(self.env, indices, actions)
+        return _step_at_env(self.env, indices, actions, **kwargs)

@@ -442,3 +442,70 @@ def test_evaluate_actor_rejects_np_bool_false_video_select(tmp_path):
 
     assert stats.videos == ()
     assert not video_path.exists()
+
+def test_evaluate_actor_stop_on_success_best_prefers_succeeding_episode(tmp_path):
+    class ShapingVsSuccessEnv(GymnasiumMockEnv):
+        def __init__(self):
+            super().__init__()
+            self.ep = -1
+
+        def reset(self, seed = None, **kwargs):
+            self.ep += 1
+            self.t = 0
+            return super().reset(seed = seed, **kwargs)
+
+        def step(self, action):
+            self.t += 1
+            if self.ep == 0:
+                # high dense reward (20.0) but fails
+                return self.obs(), 20.0, True, False, {'success': False}
+            # lower reward (5.0) but succeeds!
+            return self.obs(), 5.0, True, False, {'success': True}
+
+        def render(self):
+            # distinct color per episode so we can verify which video was saved
+            val = 10 if self.ep == 0 else 240
+            return np.full((16, 16, 3), val, dtype = np.uint8)
+
+    import imageio.v2 as imageio
+
+    video_path = tmp_path / 'best_succ.gif'
+    stats = evaluate_actor(
+        zero_actor,
+        ShapingVsSuccessEnv(),
+        episodes = 5,
+        video_path = str(video_path),
+        video_select = 'best',
+        success_threshold = 'success',
+        stop_on_success = True,
+    )
+
+    assert stats.num_episodes == 2
+    assert video_path.exists()
+    frames = imageio.mimread(video_path)
+    # episode 1 (value ~240) must be saved, NOT episode 0 (value ~10)
+    assert float(np.mean(frames[0])) > 200.
+
+def test_evaluate_actor_dm_control_and_scalar_truncated_vec():
+    from env_ssl_wrapper.mocks import DMControlMockEnv
+
+    stats_dm = evaluate_actor(zero_actor, DMControlMockEnv(), episodes = 1, max_steps = 3)
+    assert stats_dm.num_episodes == 1 and stats_dm.lengths.item() == 3.
+
+    class ScalarTruncVecEnv:
+        num_envs = 2
+        is_vector = True
+
+        def __init__(self):
+            self.t = np.zeros(2, dtype = int)
+
+        def reset(self, **kwargs):
+            self.t = np.zeros(2, dtype = int)
+            return np.zeros((2, 2)), {}
+
+        def step(self, action):
+            self.t += 1
+            return np.zeros((2, 2)), np.ones(2), self.t >= np.array([2, 3]), False, {}
+
+    stats_vec = evaluate_actor(zero_actor, ScalarTruncVecEnv(), episodes = 2)
+    assert torch.allclose(stats_vec.lengths, torch.tensor([2., 3.]))

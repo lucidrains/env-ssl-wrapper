@@ -225,6 +225,7 @@ class StreamBuffer:
         obs_cpu = to_cpu_tree(obs)
         act_cpu = to_cpu_tree(actions)
         first_leaf = tree_flatten(act_cpu)[0][0]
+        assert first_leaf.ndim >= 2, f'rollout actions must be (num_envs, steps, ...), got {tuple(first_leaf.shape)}'
         num_envs, steps = int(first_leaf.shape[0]), int(first_leaf.shape[1])
 
         term_in = default(terminated, dones)
@@ -241,9 +242,9 @@ class StreamBuffer:
         self.append_sequences(range(num_envs), rollout, [steps] * num_envs, num_envs_hint = num_envs)
 
     def _slot_chronological_order(self, slot: int) -> Tensor:
-        sz = int(self.sizes[slot].item())
-        if sz < self.slot_cap:
-            return arange(sz, dtype = torch.long)
+        count = int(self.sizes[slot].item())
+        if count < self.slot_cap:
+            return arange(count, dtype = torch.long)
         return (int(self.ptr[slot].item()) + arange(self.slot_cap, dtype = torch.long)) % self.slot_cap
 
     def _valid_windows(
@@ -260,7 +261,7 @@ class StreamBuffer:
         if key in self._window_cache:
             return self._window_cache[key]
 
-        env_id_parts, win_idx_parts, len_parts = [], [], []
+        env_id_parts, window_parts, len_parts = [], [], []
         offsets = arange(chunk_len, dtype = torch.long)
 
         for slot in range(self.num_slots):
@@ -272,44 +273,44 @@ class StreamBuffer:
                 keep = max(chunk_len, int(round(len(order) * max(0., recent_frac))))
                 order = order[-keep:]
 
-            m = int(order.shape[0])
-            b_ord = self.boundary[slot, order]
+            length = int(order.shape[0])
+            is_boundary = self.boundary[slot, order]
 
             if not allow_partial:
-                if m < chunk_len:
+                if length < chunk_len:
                     continue
-                starts = arange(0, m - chunk_len + 1, stride, dtype = torch.long)
+                starts = arange(0, length - chunk_len + 1, stride, dtype = torch.long)
                 if chunk_len > 1:
-                    starts = starts[~b_ord.unfold(0, chunk_len, 1)[starts, :-1].any(dim = -1)]
+                    starts = starts[~is_boundary.unfold(0, chunk_len, 1)[starts, :-1].any(dim = -1)]
                 if starts.numel() == 0:
                     continue
-                win_mem = order[einx.add('w, h -> w h', starts, offsets)]
-                v_lens = full((starts.shape[0],), chunk_len, dtype = torch.long)
+                window_idx = order[einx.add('w, h -> w h', starts, offsets)]
+                valid_lens = full((starts.shape[0],), chunk_len, dtype = torch.long)
             else:
-                starts = arange(0, m, stride, dtype = torch.long)
-                has_future_end = b_ord.flip(0).cummax(dim = 0).values.flip(0)
-                starts = starts[(starts + chunk_len <= m) | has_future_end[starts]]
+                starts = arange(0, length, stride, dtype = torch.long)
+                has_future_end = is_boundary.flip(0).cummax(dim = 0).values.flip(0)
+                starts = starts[(starts + chunk_len <= length) | has_future_end[starts]]
                 if starts.numel() == 0:
                     continue
 
                 padded_order = cat((order, order[-1:].expand(chunk_len)))
-                padded_b = pad(b_ord, (0, chunk_len), value = True)
+                padded_boundary = pad(is_boundary, (0, chunk_len), value = True)
                 grid = einx.add('w, h -> w h', starts, offsets)
-                b_win = padded_b[grid]
+                window_boundary = padded_boundary[grid]
 
                 # exact index of the first boundary in each window (tie-break independent)
-                first_end = ((b_win.cumsum(dim = -1) == 0).sum(dim = -1) + 1).clamp(max = chunk_len)
-                v_lens = torch.minimum(first_end, m - starts)
-                win_mem = padded_order[grid]
+                first_end = ((window_boundary.cumsum(dim = -1) == 0).sum(dim = -1) + 1).clamp(max = chunk_len)
+                valid_lens = torch.minimum(first_end, length - starts)
+                window_idx = padded_order[grid]
 
-            env_id_parts.append(full((win_mem.shape[0],), slot, dtype = torch.long))
-            win_idx_parts.append(win_mem)
-            len_parts.append(v_lens)
+            env_id_parts.append(full((window_idx.shape[0],), slot, dtype = torch.long))
+            window_parts.append(window_idx)
+            len_parts.append(valid_lens)
 
         if not env_id_parts:
             result = (zeros(0, dtype = torch.long), zeros((0, chunk_len), dtype = torch.long), zeros(0, dtype = torch.long))
         else:
-            result = (cat(env_id_parts, dim = 0), cat(win_idx_parts, dim = 0), cat(len_parts, dim = 0))
+            result = (cat(env_id_parts, dim = 0), cat(window_parts, dim = 0), cat(len_parts, dim = 0))
 
         self._window_cache[key] = result
         return result
@@ -476,6 +477,7 @@ class PairedBuffer:
         return self._slice(order, device = device)
 
     def sample(self, batch_size: int, *, recent_frac: float = 1., device: torch.device | str | None = None) -> PairedBatch:
+        assert batch_size >= 1, f'batch_size must be at least 1, got {batch_size}'
         assert self.size > 0, 'paired buffer is empty'
         win = max(1, min(self.size, int(round(self.size * max(0., recent_frac)))))
         if self.size < self.capacity:
