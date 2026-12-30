@@ -1,6 +1,7 @@
 # /// script
 # requires-python = ">=3.10"
 # dependencies = [
+#     "ccbp-pytorch>=0.0.4",
 #     "einops>=0.8.1",
 #     "env-ssl-wrapper",
 #     "fire",
@@ -19,6 +20,7 @@
 #   uv run train_lunar_sgs_populora.py                     # PopuLoRA 2+1 + stage-advance elite merge
 #   uv run train_lunar_sgs_populora.py --ablate            # monolithic PPO ablation
 #   uv run train_lunar_sgs_populora.py --compare           # run both arms on the same seed
+#   uv run train_lunar_sgs_populora.py --use-ccbp          # wrap AdamW with ccbp-pytorch
 
 from __future__ import annotations
 
@@ -30,6 +32,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from ccbp_pytorch import CCBP, NeuronConfig
 from einops import rearrange
 from gymnasium.envs.box2d.lunar_lander import FPS, LEG_AWAY, LEG_DOWN, SCALE, VIEWPORT_H, VIEWPORT_W, LunarLander
 from mean_conc_beta import Beta
@@ -210,6 +213,15 @@ def make_mlp(dim_out, hidden = 128, depth = 4):
         residual_every = 2, activation = nn.SiLU(), final_norm = True,
     )
 
+def mlp_neuron_configs(net):
+    configs = [NeuronConfig(param = net.proj_in.weight, bias = net.proj_in.bias)]
+    for block in net.layers:
+        linears = [seq[0] for seq in block.layers]
+        for i, lin in enumerate(linears):
+            outgoing = linears[i + 1].weight if i + 1 < len(linears) else None
+            configs.append(NeuronConfig(param = lin.weight, bias = lin.bias, outgoing_param = outgoing))
+    return configs
+
 class BetaActor(nn.Module):
     def __init__(self, hidden = 176, depth = 4):
         super().__init__()
@@ -228,6 +240,9 @@ class BetaActor(nn.Module):
 
     def trainable_params(self):
         return list(self.net.parameters())
+
+    def neuron_configs(self):
+        return mlp_neuron_configs(self.net)
 
 class PopuLoRAActor(nn.Module):
     def __init__(self, hidden = 128, depth = 4, pop_size = 2, low_rank = 20, init_std = 0.03):
@@ -285,6 +300,19 @@ class PopuLoRAActor(nn.Module):
     def trainable_params(self):
         lora = [*self.pop.weight_down.parameters(), *self.pop.weight_up.parameters()]
         return lora if self.base_locked else [*lora, *self.net.parameters()]
+
+    def neuron_configs(self):
+        lora = [
+            NeuronConfig(
+                param = wd,
+                axis = -1,
+                outgoing_param = self.pop.weight_up[k],
+                outgoing_axis = -1,
+                init_fn = lambda t: t.normal_(0., t.shape[1] ** -0.5),
+            )
+            for k, wd in self.pop.weight_down.items()
+        ]
+        return lora if self.base_locked else [*lora, *mlp_neuron_configs(self.net)]
 
     @torch.no_grad()
     def merge_elite_(self, idx, reseed_std = 0.02):
@@ -357,6 +385,12 @@ def run_arm(
     low_rank = 20,
     merge_delta = 12,
     eval_every = 15,
+    use_ccbp = False,
+    ccbp_continuous = True,
+    ccbp_rate = 0.015,
+    ccbp_steepness = 16.0,
+    ccbp_reset_interval = 1000,
+    ccbp_maturity_steps = None,
     save_ckpt = '',
 ):
     torch.set_num_threads(1)
@@ -375,8 +409,22 @@ def run_arm(
     envs = [SparseLunarEnv() for _ in range(num_envs)]
     eval_envs = [SparseLunarEnv() for _ in range(24)]
 
+    def make_opt(params, neuron_configs):
+        opt = torch.optim.AdamW(params, lr = 4e-4, weight_decay = 1e-4)
+        if not use_ccbp:
+            return opt
+        return CCBP(
+            opt,
+            neuron_configs = neuron_configs,
+            continuous = ccbp_continuous,
+            replacement_rate = ccbp_rate,
+            steepness = ccbp_steepness,
+            reset_interval = ccbp_reset_interval,
+            maturity_steps = ccbp_maturity_steps,
+        )
+
     value = make_mlp(1, hidden = 128, depth = 4)
-    value_opt = torch.optim.AdamW(value.parameters(), lr = 4e-4, weight_decay = 1e-4)
+    value_opt = make_opt(value.parameters(), mlp_neuron_configs(value))
 
     if use_populora:
         assert divisible_by(num_envs, pop_size), f'num_envs ({num_envs}) must be divisible by pop_size ({pop_size})'
@@ -386,7 +434,10 @@ def run_arm(
         actor = BetaActor(hidden = 176, depth = 4)
         label = 'Monolithic(ablation)'
 
-    actor_opt = torch.optim.AdamW(actor.trainable_params(), lr = 4e-4, weight_decay = 1e-4)
+    if use_ccbp:
+        label += f'+{"CCBP" if ccbp_continuous else "CBP"}'
+
+    actor_opt = make_opt(actor.trainable_params(), actor.neuron_configs())
 
     obs = np.zeros((num_envs, DIM_OBS), np.float32)
     cids = np.zeros(num_envs, np.int64)
@@ -493,7 +544,7 @@ def run_arm(
 
             if not actor.base_locked and ind_anc.max() >= 0.80:
                 actor.merge_elite_(best)
-                actor_opt = torch.optim.AdamW(actor.trainable_params(), lr = 4e-4, weight_decay = 1e-4)
+                actor_opt = make_opt(actor.trainable_params(), actor.neuron_configs())
                 k_high, merges = max(k_high, k_star), merges + 1
             elif actor.base_locked:
                 margin = 0.02 if (sgs_adv or upd == updates) else 0.07
@@ -501,6 +552,8 @@ def run_arm(
                     actor.merge_elite_(best)
                     for slot in range(actor.pop_size):
                         reset_adam_slot_(actor_opt, slot)
+                    if isinstance(actor_opt, CCBP):
+                        actor_opt.reset()
                     k_high, merges = max(k_high, k_star), merges + 1
                 else:
                     healthy = [p for p in range(actor.pop_size) if ind_anc[p] >= base_anc - 0.10]
@@ -525,7 +578,7 @@ def run_arm(
             print(f'  u={upd:3d} ({time.perf_counter() - t0:5.1f}s) | k*={k_star:2d} | S0..3={[round(r, 2) for r in rates]} | mean={np.mean(rates):.3f} | drop={[round(d, 2) for d in max_drop[:3]]}{extra}', flush = True)
 
     if save_ckpt:
-        torch.save(dict(policy = actor.net.state_dict(), use_populora = use_populora, final_rates = rates), save_ckpt)
+        torch.save(dict(policy = actor.net.state_dict(), use_populora = use_populora, use_ccbp = use_ccbp, final_rates = rates), save_ckpt)
 
     for e in envs + eval_envs:
         e.close()
@@ -541,19 +594,34 @@ def main(
     low_rank = 20,
     merge_delta = 12,
     eval_every = 15,
+    use_ccbp = False,
+    ccbp_continuous = True,
+    ccbp_rate = 0.015,
+    ccbp_steepness = 16.0,
+    ccbp_reset_interval = 1000,
+    ccbp_maturity_steps = None,
     save_ckpt = '',
 ):
+    ccbp_kwargs = dict(
+        use_ccbp = use_ccbp,
+        ccbp_continuous = ccbp_continuous,
+        ccbp_rate = ccbp_rate,
+        ccbp_steepness = ccbp_steepness,
+        ccbp_reset_interval = ccbp_reset_interval,
+        ccbp_maturity_steps = ccbp_maturity_steps,
+    )
+
     if not compare:
-        run_arm(not ablate, seed = seed, updates = updates, pop_size = pop_size, low_rank = low_rank, merge_delta = merge_delta, eval_every = eval_every, save_ckpt = save_ckpt)
+        run_arm(not ablate, seed = seed, updates = updates, pop_size = pop_size, low_rank = low_rank, merge_delta = merge_delta, eval_every = eval_every, save_ckpt = save_ckpt, **ccbp_kwargs)
         return
 
     results = [
-        run_arm(True, seed = seed, updates = updates, pop_size = pop_size, low_rank = low_rank, merge_delta = merge_delta, eval_every = eval_every),
-        run_arm(False, seed = seed, updates = updates, eval_every = eval_every),
+        run_arm(True, seed = seed, updates = updates, pop_size = pop_size, low_rank = low_rank, merge_delta = merge_delta, eval_every = eval_every, **ccbp_kwargs),
+        run_arm(False, seed = seed, updates = updates, eval_every = eval_every, **ccbp_kwargs),
     ]
     print('\nsummary')
     for r in results:
-        print(f"  {r['label']:28s} | mean={r['mean']:.3f} | native={r['native']:.3f} | drop={[round(d, 2) for d in r['max_drop'][:3]]} | mrg={r['merges']} heal={r['heals']} | steps={r['steps']} | {r['elapsed']:.1f}s")
+        print(f"  {r['label']:32s} | mean={r['mean']:.3f} | native={r['native']:.3f} | drop={[round(d, 2) for d in r['max_drop'][:3]]} | mrg={r['merges']} heal={r['heals']} | steps={r['steps']} | {r['elapsed']:.1f}s")
 
 if __name__ == '__main__':
     fire.Fire(main)
